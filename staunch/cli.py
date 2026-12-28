@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -48,6 +49,10 @@ def print_report(report: Report) -> None:
           + ("one program (stable)" if len(built.variants) == 1 else f"{len(built.variants)} different programs"))
     for n, (mod_hash, variant) in enumerate(zip(built.mod_hashes, built.variants), 1):
         print(f"  variant {n}: mod hash {mod_hash.hex()} ({variant.count} of {built.compiles})")
+    print("  Source: " + (f"commit {report.commit}, checked" if built.pinned
+                          else "the working folder, not checked against a commit"))
+    print("  Fence: " + ("on, the compile could read only the project's own files" if built.fenced
+                         else "off (--unfenced)"))
     for warning in report.warnings:
         print(f"\nWarning: {warning}")
 
@@ -59,8 +64,19 @@ def _parse_hash(text: str) -> bytes:
     return blob
 
 
+def _seconds(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if not (math.isfinite(value) and value > 0):
+        raise argparse.ArgumentTypeError(f"must be a number of seconds above 0, not {text!r}")
+    return value
+
+
 def cmd_build(args) -> int:
-    built = rebuild(load(args.recipe, args.root), args.n)
+    built = rebuild(load(args.recipe, args.root), args.n, allow_unpinned=args.allow_unpinned,
+                    fenced=not args.unfenced, timeout=args.compile_timeout)
     for mod_hash, variant in zip(built.mod_hashes, built.variants):
         print(f"{mod_hash.hex()}  {variant.count} of {args.n} compiles, {len(variant.program)} bytes")
     for warning in built.warnings:
@@ -70,18 +86,19 @@ def cmd_build(args) -> int:
 
 def cmd_verify(args) -> int:
     recipe = load(args.recipe, args.root)
+    opts = {"allow_unpinned": args.allow_unpinned, "fenced": not args.unfenced, "timeout": args.compile_timeout}
     if args.coin:
         puzzle, puzzle_hash = fetch.coin(args.coin, args.chia, args.max_puzzle_bytes)
         if puzzle is None:
-            report = verify_hash(recipe, puzzle_hash, args.n)
+            report = verify_hash(recipe, puzzle_hash, args.n, **opts)
             report.warnings.append("the coin is unspent, so only its puzzle hash is public")
         else:
-            report = verify_puzzle(recipe, puzzle, args.n)
+            report = verify_puzzle(recipe, puzzle, args.n, **opts)
     elif args.hash:
-        report = verify_hash(recipe, _parse_hash(args.hash), args.n)
+        report = verify_hash(recipe, _parse_hash(args.hash), args.n, **opts)
     else:
         text = Path(args.puzzle_file).read_text() if args.puzzle_file else args.puzzle
-        report = verify_puzzle(recipe, program.from_hex(text, args.max_puzzle_bytes), args.n)
+        report = verify_puzzle(recipe, program.from_hex(text, args.max_puzzle_bytes), args.n, **opts)
 
     if args.json:
         print(json.dumps(report.as_dict(), indent=2))
@@ -101,7 +118,14 @@ def parser() -> argparse.ArgumentParser:
         p.add_argument("recipe", help="the recipe file (JSON)")
         p.add_argument("--root", help="the checkout the recipe's paths start from (default: the recipe's folder)")
         p.add_argument("-n", type=int, default=16, metavar="N", help="compiles per check (default 16)")
+        p.add_argument("--compile-timeout", type=_seconds, default=build.COMPILE_SECONDS, metavar="SECONDS",
+                       help="stop a compile that takes longer than this; the limit is per compile, not for the "
+                            f"whole run (default {build.COMPILE_SECONDS})")
         p.add_argument("--strict", action="store_true", help="exit 3 if the source compiles more than one way")
+        p.add_argument("--allow-unpinned", action="store_true",
+                       help="build the files as they are if the recipe names a commit but --root is not a git checkout")
+        p.add_argument("--unfenced", action="store_true",
+                       help="compile without the file fence, for a source you trust: it can read and write your files")
 
     common(commands.add_parser("build", help="rebuild a recipe and print its mod hash"))
     v = commands.add_parser("verify", help="check a recipe against a puzzle, coin or hash")

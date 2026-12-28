@@ -15,7 +15,8 @@ format, with examples, is in docs/recipes.md. In short:
       "curry": [ ...values... ]              values curried on top
     }
 
-Paths are relative to the checkout root, and may not point outside it.
+Paths are relative to the checkout root, are written without ".." steps, and may
+not point outside it.
 """
 from __future__ import annotations
 
@@ -103,13 +104,22 @@ def parse_value(raw, where: str) -> Value:
 
 
 def _inside(root: Path, relative, where: str) -> Path:
-    """`root / relative`, refusing anything that resolves outside `root`."""
+    """`root / relative`, refusing anything but a plain path that stays in `root`.
+
+    The path is returned as written, symlinks and all. A pinned build looks for
+    that same path in the commit, so a link swapped in the working tree cannot
+    choose which of the commit's files is compiled.
+    """
     if not isinstance(relative, str):
         raise RecipeError(f"{where}: expected a path string")
     path = (root / relative).resolve()
     if not path.is_relative_to(root):
         raise RecipeError(f"{where}: {relative!r} points outside the checkout {root}")
-    return path
+    if Path(relative).is_absolute():
+        raise RecipeError(f"{where}: {relative!r} is an absolute path; recipe paths are relative to the checkout root")
+    if ".." in Path(relative).parts:
+        raise RecipeError(f"{where}: {relative!r} has a \"..\" step; write the path from the checkout root without one")
+    return root / relative
 
 
 def _values(raw, where: str) -> list[Value]:

@@ -24,7 +24,7 @@ sure what they read is what runs.
 
 ## Try it in two minutes
 
-You need Python 3.10 or later and git.
+You need Linux (kernel 5.13 or later), Python 3.10 or later, and git.
 
 ```sh
 pip install staunch
@@ -41,6 +41,18 @@ staunch verify examples/chia_puzzles/cat_v2.json --root chia_puzzles --puzzle-fi
 ```
 
 Then try `cat_v2_one_token.json`, which also checks which token it is.
+
+### The file fence
+
+A Chialisp source can make the compiler read and write any file you can, while
+it compiles. So Staunch runs every compile behind a fence (Linux Landlock,
+nothing extra to install): it can read only the project's own files and write
+only a scratch folder. Where the fence cannot be put up (macOS, Windows, an old
+kernel, some containers), Staunch refuses to compile. `--unfenced` compiles
+without it, for a source you trust.
+
+On macOS and Windows, Staunch is therefore usable only with `--unfenced`, and
+is untested there.
 
 ## What you can check
 
@@ -65,7 +77,12 @@ beside their source.
 | **NO MATCH** | The recipe's code is nowhere in the puzzle | `no-match` | 1 |
 
 Staunch exits 2 when it refuses to run, for example with the wrong compiler
-version or a checkout at the wrong commit. It never guesses.
+version, a checkout at the wrong commit, or a compile it cannot fence. It never
+guesses.
+
+With `--strict`, Staunch exits 3 when the result is a match but the source
+compiles to more than one program (an "unstable" source). Without `--strict`,
+that case is only a warning and the exit code stays 0.
 
 ## Documentation
 
@@ -93,7 +110,7 @@ version or a checkout at the wrong commit. It never guesses.
 
 ## Status
 
-Version 0.1.0. Tested on 115 puzzles from Chia, TibetSwap and warp.green, and on
+Version 0.2.0. Tested on 115 puzzles from Chia, TibetSwap and warp.green, and on
 live mainnet coins of 32 of them. See [CHANGELOG.md](https://github.com/Yarrow-Labs/Staunch/blob/main/CHANGELOG.md).
 
 ## Licence

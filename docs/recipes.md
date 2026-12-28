@@ -20,7 +20,8 @@ Put a file such as `staunch/my_puzzle.json` in your repo:
 }
 ```
 
-Check it rebuilds, from your repo's root:
+Check it rebuilds, from your repo's root (on Linux 5.13 or later: Staunch
+compiles behind a file fence, which keeps the source to your project's files):
 
 ```sh
 staunch build staunch/my_puzzle.json --root .
@@ -44,14 +45,23 @@ staunch verify staunch/my_puzzle.json --root . --coin <a spent coin id>
 | `name` | no | Shown in reports. Default: the source path |
 | `source` | yes | The `.clsp` file to compile, relative to the checkout root |
 | `include` | no | Folders the compiler searches for `(include ...)` files, in order |
-| `compiler` | yes | `"clvm_tools_rs <version>"`, the exact version you built with |
+| `compiler` | yes | `"clvm_tools_rs <version>"`, the exact version you built with, no later than 0.4.0 |
 | `repo` | no | Where the source lives. Shown, not checked |
-| `commit` | no, but use it | The git commit the source must be at. Staunch refuses any other commit, and uncommitted changes |
+| `commit` | no, but use it | The git commit the source must be at. Staunch refuses any other commit, uncommitted changes, and a folder that is not a git checkout (unless `--allow-unpinned` is passed) |
 | `precurry` | no | Values baked into your published mod before deployment (section 4) |
 | `curry` | no | The values curried in at deployment (section 3). Leave it out to check the code alone |
 
 Paths are relative to the checkout root (`--root`, or the recipe's own folder).
-They cannot point outside it.
+They cannot point outside it, and they must be written without `..` steps and
+not as absolute paths. A recipe that names a commit can use only the
+repository's own files, not those of a git submodule in it. In your source
+too, name every file in an `include`, `embed-file` or `compile-file` by a plain
+path inside the include folders, written out: Staunch refuses `..`, absolute
+paths and names the program works out (only `--unfenced` with no commit checked
+lets them by). Keep every file the build reads inside the project, and do not
+put the source's own path into the program (`_get_compile_filename` and the
+like): a pinned build compiles in a randomly named folder, so it could not be
+matched.
 
 **Find your compiler version** with `pip show clvm_tools_rs`. Chia's own
 puzzles reproduce on 0.4.0. If you built with something else, such as the `run`
@@ -130,6 +140,9 @@ Patterns known to trigger it:
 Turning one inline helper into a `defun`, or passing values to a named function
 instead of a multi-binding `assign`, has fixed every case seen so far. Run
 `staunch build --strict -n 64` until you get one hash.
+
+Each compile is stopped after 600 seconds. If yours is slower, tell your users
+to pass `--compile-timeout SECONDS`.
 
 ## 6. Publishing checklist
 
