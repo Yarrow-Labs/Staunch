@@ -4,13 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "staunch"
-version = "0.1.1"
+version = "0.2.0"
 description = "Check that a Chialisp contract's published source is the code on chain"
 authors = [{ name = "Yarrow Labs" }]
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
-dependencies = ["clvm>=0.9.10", "clvm_tools_rs>=0.1.48"]
+# Later compilers ship as `chialisp`, with new ways of reading files, so moving to one is a deliberate step.
+dependencies = [
+  "clvm>=0.9.10",
+  "clvm_tools_rs>=0.1.48,<=0.4.0",
+  # clvm needs chia_rs, which has no ready-made packages for Python 3.10 from 0.53 on.
+  "chia_rs<0.53; python_version < '3.11'",
+]
 keywords = ["chia", "chialisp", "clvm", "verification", "reproducible-builds"]
 classifiers = [
   "Development Status :: 3 - Alpha",

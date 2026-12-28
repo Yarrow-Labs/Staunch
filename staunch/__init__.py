@@ -1,2 +1,2 @@
 """Staunch: check that a Chialisp source is the puzzle on chain."""
-__version__ = "0.1.1"
+__version__ = "0.2.0"

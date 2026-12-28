@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+- Behaviour change: every compile now runs behind a file fence (Linux Landlock,
+  kernel 5.13 or later), because the compiler lets a source read and write any
+  file you can. It can read only the project's own files and write only a
+  scratch folder. Where the fence cannot be put up, including on macOS and
+  Windows, Staunch now refuses (exit 2). `--unfenced` compiles without it, for a
+  source you trust. Reports have a `Fence:` line, `--json` has `fenced`, and
+  `--unfenced` adds a warning.
+- A recipe that names a commit is now compiled from that commit's own files,
+  exported to a scratch folder, so ignored files and assume-unchanged edits in
+  the working tree can no longer change the build.
+- Behaviour change: a recipe that names a commit is now refused (exit 2) if the
+  root is not a git checkout, instead of being built from the folder with a
+  warning. `--allow-unpinned` restores the old behaviour. Reports and `--json`
+  now say whether the commit was checked.
+- A pinned build is now refused (exit 2) if the source or an include folder
+  reaches a file outside the commit's own files through a symlink.
+- A pinned build is now refused (exit 2) if the source or an include folder
+  reaches a git submodule. A submodule is a separate project: check it on its
+  own, with `--root` at the submodule and a recipe that names its commit.
+- Behaviour change: a pinned build, and a fenced unpinned one, is now refused
+  (exit 2) if the source, or a file it includes, names a file by an absolute
+  path or with a `..` step, or in a way that cannot be read off the text.
+- Behaviour change: a fenced unpinned build with two or more include folders is
+  now refused (exit 2) if a symlink in its files leads outside the root.
+- Behaviour change: each compile is now stopped after 600 seconds (exit 2);
+  `--compile-timeout SECONDS` changes the limit. After a compile fails, no more
+  are started.
+- `clvm_tools_rs` is now capped at 0.4.0. Later compilers ship under another
+  package name, `chialisp`.
+- On Python 3.10, `chia_rs` (which `clvm` needs) is held below 0.53, the first
+  version with no ready-made package for 3.10, so that Staunch installs there.
+- A node that times out, or replies with something other than what was asked
+  for, is now refused with a message (exit 2) instead of crashing with exit 1,
+  the code for no match.
+- Fixed: a source or include folder swapped for a symlink in the working tree
+  could make a pinned build compile a different file from the commit and still
+  report the commit as checked. A pinned build now looks in the commit for the
+  path the recipe writes. A failing `git status` is now refused (exit 2)
+  instead of passing the check, and `git replace` refs are ignored.
+- Behaviour change: a recipe path that is absolute, or has a `..` step, is now
+  refused (exit 2), even if it stays inside the checkout.
+
 ## 0.1.1 (2026-10-22)
 
 - A puzzle read from `--puzzle`, `--puzzle-file` or a node is refused if it is

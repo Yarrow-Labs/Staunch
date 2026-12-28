@@ -7,6 +7,13 @@ explorer, an auditor.
 ## 1. What you need
 
 - **Staunch:** `pip install staunch`. Python 3.10 or later.
+- **Linux, kernel 5.13 or later.** Staunch compiles behind a file fence (Linux
+  Landlock, nothing extra to install), so that the source can read only the
+  project's own files and write only a scratch folder. Without the fence, a
+  source can make the compiler read and write any file you can, so Staunch
+  refuses (exit 2): on macOS, Windows, an old kernel and in some containers.
+  `--unfenced` compiles without it; use it only for a source you trust. macOS
+  and Windows are untested.
 - **The project's source, checked out with git**, at the commit its recipe
   names: `git clone <repo> && git -C <folder> checkout <commit>`.
 - **The project's recipe.** A small JSON file, usually published in the
@@ -15,7 +22,8 @@ explorer, an auditor.
 - **The right compiler.** The recipe names one, for example `clvm_tools_rs
   0.4.0`. Staunch refuses to build with any other, because a different
   compiler can give different bytes. Install it with
-  `pip install clvm_tools_rs==0.4.0`.
+  `pip install clvm_tools_rs==0.4.0`. Staunch works with no version later than
+  0.4.0.
 - **Something to check:** a revealed puzzle, a coin id or a puzzle hash.
 
 ## 2. Getting something to check
@@ -62,6 +70,8 @@ Standard layers, outermost first:
 
 Build: 16 compiles, one program (stable)
   variant 1: mod hash 37bef360... (16 of 16)
+  Source: commit d122456f..., checked
+  Fence: on, the compile could read only the project's own files
 ```
 
 - **The first line is the answer.** See the table below.
@@ -80,6 +90,10 @@ Build: 16 compiles, one program (stable)
   token's asset id.
 - **Build** says how many compiles ran and how many different programs they
   gave. "Stable" is what you want to see.
+- **Source** says whether the build came from the recipe's commit, checked, or
+  from the working folder with no commit checked.
+- **Fence** says whether the compiles were fenced. With `--unfenced` it reads
+  `off (--unfenced)`.
 
 | Answer | What it means | What to do |
 |---|---|---|
@@ -94,7 +108,9 @@ code is the same as without it.
 | Field | Holds |
 |---|---|
 | `recipe` | The recipe's name |
+| `commit` | `named`: the recipe's commit, or `null`. `verified`: `true` only if it names one and the checkout passed the check |
 | `result` | `match`, `code-match`, `values-differ` or `no-match` (the four answers above, in order) |
+| `fenced` | `true` if the compiles could read only the project's own files; `false` with `--unfenced` |
 | `found_at` | Where the code was found, as printed; `null` if it was not found or a hash was checked |
 | `variant` | Which build variant matched, counting from 0; `null` if none |
 | `details` | The lines printed under the answer, such as each curried value |
@@ -113,10 +129,23 @@ follow a recipe exactly. It never guesses its way round a problem.
 |---|---|---|
 | `the recipe needs clvm_tools_rs X; this machine has Y` | Wrong compiler version | `pip install clvm_tools_rs==X` (a virtual environment per version helps) |
 | `the checkout is at ...; the recipe names ...` | Wrong commit checked out | `git -C <folder> checkout <commit>` |
+| `the recipe names commit ...; ... is not a git checkout` | The source is not a git clone (a downloaded archive, say) | Clone it with git and check out the commit, or pass `--allow-unpinned` |
 | `the recipe's files have uncommitted changes` | Local edits to the source | `git -C <folder> stash`, or check out a clean copy |
 | `not found: ...` | Wrong `--root`, or a path the recipe gets wrong | Point `--root` at the project's checkout |
-| `points outside the checkout` | A recipe path leads out of the checkout | The recipe is wrong. Staunch never reads outside the checkout |
+| `... is a symlink leading outside the files of commit ...` | The commit contains a symlink leading outside the repository, so what it points to is not pinned | The project should commit the file itself |
+| `... is a git submodule` | The recipe's files reach a git submodule, a separate project nested in this one, which a pinned build does not read | Check the nested project on its own: point `--root` at the submodule and use a recipe that names its commit |
+| `... line N includes ...` (or `embeds`, `has "include"`, `uses "_read"`) | The source names a file by an absolute path or with `..`, or in a way Staunch cannot read, so it may not be one of the commit's own files | The project should name its files by plain paths inside its include folders |
+| `points outside the checkout` | A recipe path leads out of the checkout | The recipe is wrong. Staunch refuses a recipe path outside the checkout |
+| `... is an absolute path` | A recipe path is written from the top of the filesystem | The recipe is wrong. It should give the path from the checkout root |
+| `... has a ".." step` | A recipe path goes up a folder with `..` | The recipe is wrong. It should give the path from the checkout root without one |
+| `the working tree could not be checked` | `git status` failed, so local edits cannot be ruled out | Fix what git reports (the message quotes it), or clone afresh |
+| `... is not in commit ...` | A file the recipe names is not part of the commit | The recipe is wrong, or names the wrong commit |
+| `the compile of ... could not be fenced: ...` | The fence cannot be put up here; the message says why | Use Linux 5.13 or later with Landlock. If you trust the source, `--unfenced` |
+| `... is a symlink leading outside ..., or lies under one; a fenced compile cannot follow it` | No commit was checked, the recipe has two or more include folders, and a symlink among its files leads outside `--root` | Put the file itself in the project, or point `--root` at a folder that holds both. If you trust the source, `--unfenced` |
+| `... in a fenced build every file must be named by a plain path ...` | No commit was checked, and the source names a file by an absolute path or with `..`, or in a way Staunch cannot read | The project should name its files by plain paths inside its include folders. If you trust the source, `--unfenced` |
 | `compile failed ...` | The source does not compile as the recipe says | Often a missing `include` folder; the message names the file |
+| `The compile can read only the project's own files.` (under `compile failed`) | The compiler could not get at a file, perhaps one the fence keeps from it | Check `--root` and the include folders. A source that needs a file from outside the project cannot be checked behind the fence |
+| `the compile of ... was stopped at the time limit of ... seconds` | One compile took longer than the limit (600 seconds by default) | Some honest sources are slow: raise it with `--compile-timeout SECONDS` |
 | `the node's puzzle reveal does not hash to the coin's puzzle hash` | The node returned a wrong puzzle | Use another node; do not trust this one |
 
 ## 5. Warnings worth reading
@@ -126,6 +155,11 @@ follow a recipe exactly. It never guesses its way round a problem.
   It is not a sign of foul play: it is a known compiler behaviour. But a
   project should fix it, because users' tools may build a different variant.
   Use `--strict` to make it an error (exit 3).
+- **"the commit was not checked"**: you passed `--allow-unpinned` for a
+  folder that is not a git checkout, so the files were built as they are. They
+  may not be the commit's.
+- **"the compile was not fenced"**: you passed `--unfenced`, so the source
+  could read and write files on your machine while it compiled.
 - **"the recipe names no commit"**: Staunch cannot tell which version of the
   source you checked. Prefer recipes that name one.
 - **"the coin is unspent"**: only its hash could be checked; see section 2.
@@ -133,16 +167,28 @@ follow a recipe exactly. It never guesses its way round a problem.
 ## 6. Command reference
 
 ```
-staunch build  RECIPE [--root DIR] [-n N] [--strict]
-staunch verify RECIPE [--root DIR] [-n N] [--strict] [--json] [--chia PATH] [--max-puzzle-bytes N]
+staunch build  RECIPE [--root DIR] [-n N] [--compile-timeout SECONDS] [--strict] [--allow-unpinned] [--unfenced]
+staunch verify RECIPE [--root DIR] [-n N] [--compile-timeout SECONDS] [--strict] [--allow-unpinned] [--unfenced]
+               [--json] [--chia PATH] [--max-puzzle-bytes N]
                (--puzzle HEX | --puzzle-file FILE | --coin COIN_ID | --hash PUZZLE_HASH)
 ```
 
 - `--root DIR`: the checkout the recipe's paths start from. Default: the
-  recipe's own folder.
+  recipe's own folder. If no commit is checked, the source can read anything
+  under this folder, including files such as `.env` or `.git`, so do not point
+  it at your home folder.
 - `-n N`: compiles per check. Default 16. More finds rarer variants and takes
   longer.
+- `--compile-timeout SECONDS`: stop a compile that takes longer than this, and
+  refuse (exit 2). Default 600. The limit is per compile, not for the whole run.
+  After one fails, no more are started.
 - `--strict`: exit 3 if the source compiles more than one way.
+- `--allow-unpinned`: if the recipe names a commit but `--root` is not a git
+  checkout, build the files as they are, with a warning, instead of refusing.
+  It does not allow a wrong commit or uncommitted changes.
+- `--unfenced`: compile without the file fence, for a source you trust: it can
+  read and write your files. A pinned build still refuses the file names and
+  symlinks it would refuse with the fence.
 - `--max-puzzle-bytes N`: refuse a puzzle longer than N bytes (exit 2). Default
   65,536; the largest real puzzle we have tested is under 5,000. Applies to
   `--puzzle`, `--puzzle-file` and `--coin`.

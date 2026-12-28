@@ -4,7 +4,8 @@ The steps, in order:
 
 1. `preflight`: refuse a recipe this machine cannot follow exactly (wrong
    compiler version, wrong commit, uncommitted changes, missing files).
-2. `rebuild`: compile the source many times; each distinct program is a
+2. `rebuild`: compile the source many times (a pinned recipe from a fresh export
+   of its commit, not the working tree); each distinct program is a
    *variant*. Its *mod hash* is its tree hash, after any `precurry` values.
 3. `verify_puzzle`: search the puzzle for the recipe's code. The search starts
    with the whole puzzle and goes breadth-first through every program curried
@@ -19,13 +20,17 @@ exactly like one given in full.
 """
 from __future__ import annotations
 
+import os
 import subprocess
+import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import IntEnum
+from pathlib import Path
 
 from clvm import SExp
 
-from . import build, program
+from . import build, program, scan
 from .layers import Layer, name_of, peel
 from .recipe import Recipe, RecipeError
 
@@ -51,6 +56,8 @@ class Build:
     variants: list[build.Variant]
     mod_hashes: list[bytes]          # one per variant, same order
     warnings: list[str]
+    pinned: bool                     # the commit check passed
+    fenced: bool                     # the compiles could read only the project's own files
 
     @property
     def compiles(self) -> int:
@@ -67,11 +74,14 @@ class Report:
     variant: int | None = None       # index of the variant that matched
     details: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    commit: str | None = None        # the commit the recipe names
 
     def as_dict(self) -> dict:
         return {
             "recipe": self.recipe,
+            "commit": {"named": self.commit, "verified": self.build.pinned},
             "result": self.result.label,
+            "fenced": self.build.fenced,
             "found_at": None if self.location is None else (" > ".join(self.location) or "the whole puzzle"),
             "variant": self.variant,
             "details": self.details,
@@ -84,12 +94,40 @@ class Report:
 
 # --- 1. preflight ----------------------------------------------------------------
 
-def _git(root, *args) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+def _git(root, *args, env=None) -> subprocess.CompletedProcess:
+    """Run git in `root`, ignoring replace refs.
+
+    A `git replace` ref swaps one object for another while HEAD still shows the
+    same commit, so what was read would not be what the commit holds.
+    """
+    env = {**(os.environ if env is None else env), "GIT_NO_REPLACE_OBJECTS": "1"}
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
+                          errors="surrogateescape", env=env)      # a file name need not be valid text
 
 
-def preflight(recipe: Recipe) -> list[str]:
-    """Raise RecipeError if the recipe cannot be followed exactly; return warnings."""
+def preflight(recipe: Recipe, *, allow_unpinned: bool = False) -> list[str]:
+    """Raise RecipeError if the recipe cannot be followed exactly; return warnings.
+
+    `allow_unpinned` lets a recipe that names a commit be built from a folder
+    that is not a git checkout, with a warning.
+    """
+    return _preflight(recipe, allow_unpinned=allow_unpinned)[0]
+
+
+def _unchecked(recipe: Recipe, git_said: str) -> str:
+    """Why a folder git cannot read is refused, and what to do.
+
+    git's own words are quoted, because it also fails in a real checkout it
+    will not read: one with no commits, or one owned by another user.
+    """
+    source = f" from {recipe.repo}" if recipe.repo else ""
+    return (f"the recipe names commit {recipe.commit}; {recipe.root} is not a git checkout, so the commit "
+            f"cannot be checked. Clone the source with git{source} and check that commit out, "
+            f"or pass --allow-unpinned to build the files as they are. git said: {(git_said.strip() or '(nothing)').splitlines()[0]}")
+
+
+def _preflight(recipe: Recipe, *, allow_unpinned: bool = False) -> tuple[list[str], bool]:
+    """`preflight`, also saying whether the checkout passed the commit check."""
     try:
         package, version = recipe.compiler.split()
     except ValueError:
@@ -105,24 +143,177 @@ def preflight(recipe: Recipe) -> list[str]:
             raise RecipeError(f"not found: {path}")
 
     if not recipe.commit:
-        return ["the recipe names no commit, so which version of the source was checked is not pinned"]
+        return ["the recipe names no commit, so which version of the source was checked is not pinned"], False
     head = _git(recipe.root, "rev-parse", "HEAD")
     if head.returncode != 0:
-        return [f"the commit was not checked: {recipe.root} is not a git checkout"]
+        if not allow_unpinned:
+            raise RecipeError(_unchecked(recipe, head.stderr))
+        return [f"the commit was not checked: {recipe.root} is not a git checkout"], False
     if head.stdout.strip() != recipe.commit:
         raise RecipeError(f"the checkout is at {head.stdout.strip()}; the recipe names {recipe.commit}. "
                           f"Run: git -C {recipe.root} checkout {recipe.commit}")
-    dirty = _git(recipe.root, "status", "--porcelain", "--", *map(str, files)).stdout.strip()
-    if dirty:
+    if dirty := _changes(recipe.root, files):
         raise RecipeError(f"the recipe's files have uncommitted changes:\n{dirty}")
-    return []
+    return [], True
+
+
+def _changes(root: Path, files: list[Path]) -> str:
+    """What `git status` reports for `files`; RecipeError if it cannot say.
+
+    Each path is asked about as written and, if a symlink makes it different,
+    where it leads: a swapped link shows at the first, an edit at the second.
+    """
+    paths = dict.fromkeys([*files, *(path.resolve() for path in files)])     # no repeats, order kept
+    done = _git(root, "status", "--porcelain", "--", *map(str, paths))
+    if done.returncode != 0:
+        said = (done.stderr.strip() or "(nothing)").splitlines()[0]
+        raise RecipeError(f"the working tree could not be checked for uncommitted changes. git said: {said}")
+    return done.stdout.strip()
 
 
 # --- 2. rebuild ------------------------------------------------------------------
 
-def rebuild(recipe: Recipe, times: int = 16) -> Build:
-    warnings = preflight(recipe)
-    variants = build.compile_many(recipe.source, recipe.include, times)
+def _git_output(root, *args, env=None) -> str:
+    """Run git and return its output; raise RecipeError with git's message if it fails."""
+    done = _git(root, *args, env=env)
+    if done.returncode != 0:
+        raise RecipeError(f"git {args[0]} failed: {done.stderr.strip()}")
+    return done.stdout.removesuffix("\n")
+
+
+@contextmanager
+def _export(recipe: Recipe):
+    """The commit's own files in a scratch folder.
+
+    Yields the exported tree, the folder in it standing in for the root, and
+    the folders in it that stand where the commit has a git submodule. Those
+    are empty: a submodule's files belong to another repository.
+
+    The working tree can differ from the commit in ways `git status` does not
+    show (ignored files, assume-unchanged), so it is not what gets compiled.
+    A temporary index leaves the repository's own index and files alone.
+    """
+    top = _git_output(recipe.root, "rev-parse", "--show-toplevel")
+    prefix = _git_output(recipe.root, "rev-parse", "--show-prefix")
+    with tempfile.TemporaryDirectory(prefix="staunch-") as scratch:
+        scratch = Path(scratch).resolve()
+        env = {**os.environ, "GIT_INDEX_FILE": str(scratch / "index")}
+        _git_output(top, "read-tree", recipe.commit, env=env)
+        _git_output(top, "checkout-index", "--all", f"--prefix={scratch}/tree/", env=env)
+        entries = _git_output(top, "ls-files", "--stage", "-z", env=env).split("\0")
+        submodules = [scratch / "tree" / entry.split("\t", 1)[1]
+                      for entry in entries if entry.startswith("160000 ")]
+        yield scratch / "tree", scratch / "tree" / prefix, submodules
+
+
+def _unreadable(tree: Path, starts: list[Path], submodules: list[Path]) -> tuple[Path | None, Path | None]:
+    """What stops reading `starts` from being reading the commit's own files.
+
+    Returns (link, None) for a path by which reading would leave `tree`: a start
+    that resolves outside it, or a symlink in or under a start that does.
+    Returns (None, submodule) for a submodule folder that a start, or anything
+    in or under one, is or leads into. Otherwise (None, None).
+
+    Links that stay inside are followed, each folder once, so a link cycle ends.
+    """
+    def inside(path) -> Path | None:
+        real = Path(os.path.realpath(path))     # unlike resolve(), never raises on a link loop
+        return real if real.is_relative_to(tree) else None
+
+    folders = []
+    for start in starts:
+        if (real := inside(start)) is None:
+            return start, None
+        folders.append(real)
+    walked = set()
+    while folders:
+        folder = folders.pop()      # or a file: a start, or where a link leads
+        for submodule in submodules:
+            if folder.is_relative_to(submodule):
+                return None, submodule
+        if folder in walked or not folder.is_dir():
+            continue
+        walked.add(folder)
+        with os.scandir(folder) as entries:
+            for entry in sorted(entries, key=lambda e: e.name):
+                if entry.is_symlink():
+                    if (real := inside(entry.path)) is None:
+                        return Path(entry.path), None
+                    folders.append(real)
+                elif entry.is_dir():
+                    folders.append(Path(entry.path))
+    return None, None
+
+
+def _compile_commit(recipe: Recipe, times: int, *, fenced: bool = True,
+                    timeout: float = build.COMPILE_SECONDS) -> list[build.Variant]:
+    """Compile the recipe's source as its commit has it."""
+    with _export(recipe) as (tree, root, submodules):
+        paths = [recipe.source, *recipe.include]
+        source, *include = copies = [root / path.relative_to(recipe.root) for path in paths]
+
+        def real_name(copy: Path) -> str:
+            """A path in the export, as the user knows it."""
+            if copy.is_relative_to(root):
+                return str(recipe.root / copy.relative_to(root))
+            return f"{copy.relative_to(tree)} in the repository"
+
+        # Both before the existence check: either may look like a missing file.
+        link, submodule = _unreadable(tree, copies, submodules)
+        if link:
+            raise RecipeError(f"{real_name(link)} is a symlink leading outside the files of commit {recipe.commit}, "
+                              "or lies under one; a pinned build cannot follow it")
+        if submodule:
+            raise RecipeError(f"{real_name(submodule)} is a git submodule: a separate project nested in this one, "
+                              "which a pinned build does not read. Staunch checks one project at a time. To check "
+                              "code that lives in the submodule, point --root at it and use a recipe that names "
+                              "that project's own commit")
+        for path, copy in zip(paths, copies):
+            if not copy.exists():
+                raise RecipeError(f"{path} is not in commit {recipe.commit}")
+        if found := scan.find(source, include):
+            raise RecipeError(f"{real_name(found.path)} line {found.line} {found.what}: in a pinned build every "
+                              "file must be named by a plain path inside the include folders, without \"..\" or an "
+                              "absolute path, because other names can lead outside the commit's own files")
+        try:
+            return build.compile_many(source, include, times, readable=tree, fenced=fenced, timeout=timeout)
+        except build.BuildError as e:   # name the real files, not the scratch copies
+            raise type(e)(str(e).replace(str(root), str(recipe.root))) from None
+
+
+def _refuse_silent_substitutes(recipe: Recipe) -> None:
+    """Refuse an unpinned source that a fenced compile could misread without an error.
+
+    The compiler takes a file it may not open as missing and looks further: in a
+    later include folder, then from its own working folder, where ".." steps can
+    lead back into the project. So the fence alone can swap one file for another.
+    With several include folders a symlink out of the root does this to a plain
+    name; with one, a plain name has nowhere else to go.
+    """
+    instead = ("a fenced compile could silently use another file in its place. If you trust this source, "
+               "--unfenced compiles without the fence")
+    if len({os.path.realpath(folder) for folder in recipe.include}) > 1:
+        link, _ = _unreadable(recipe.root.resolve(), [recipe.source, *recipe.include], [])
+        if link:
+            raise RecipeError(f"{link} is a symlink leading outside {recipe.root}, or lies under one; a fenced "
+                              "compile cannot follow it, and could silently use another file in its place. If you trust "
+                              "this source, --unfenced compiles without the fence")
+    if found := scan.find(recipe.source, recipe.include):
+        raise RecipeError(f"{found.path} line {found.line} {found.what}: in a fenced build every file must be named "
+                          f"by a plain path inside the include folders, without \"..\" or an absolute path, "
+                          f"because otherwise {instead}")
+
+
+def rebuild(recipe: Recipe, times: int = 16, *, allow_unpinned: bool = False, fenced: bool = True,
+            timeout: float = build.COMPILE_SECONDS) -> Build:
+    warnings, pinned = _preflight(recipe, allow_unpinned=allow_unpinned)
+    if pinned:
+        variants = _compile_commit(recipe, times, fenced=fenced, timeout=timeout)
+    else:
+        if fenced:
+            _refuse_silent_substitutes(recipe)
+        variants = build.compile_many(recipe.source, recipe.include, times, readable=recipe.root, fenced=fenced,
+                                      timeout=timeout)
     precurry = [v.hash for v in recipe.precurry]
     mod_hashes = []
     for variant in variants:
@@ -131,7 +322,9 @@ def rebuild(recipe: Recipe, times: int = 16) -> Build:
     if len(variants) > 1:
         counts = ", ".join(f"{h.hex()[:12]}… ({v.count} of {times})" for h, v in zip(mod_hashes, variants))
         warnings.append(f"this source is unstable: {times} compiles gave {len(variants)} different programs: {counts}")
-    return Build(variants, mod_hashes, warnings)
+    if not fenced:
+        warnings.append("the compile was not fenced, so the source could read and write files on this machine")
+    return Build(variants, mod_hashes, warnings, pinned, fenced)
 
 
 # --- 3. compare ------------------------------------------------------------------
@@ -208,10 +401,12 @@ def _places(puzzle: SExp):
                     queue.append((value, location + [f"{name_of(code_hash)}, curried value {index}"]))
 
 
-def verify_puzzle(recipe: Recipe, puzzle: SExp, times: int = 16) -> Report:
+def verify_puzzle(recipe: Recipe, puzzle: SExp, times: int = 16, *, allow_unpinned: bool = False,
+                  fenced: bool = True, timeout: float = build.COMPILE_SECONDS) -> Report:
     """Search a revealed puzzle for the recipe's code, at any depth."""
-    built = rebuild(recipe, times)
-    report = Report(recipe.name, built, layers=peel(puzzle), warnings=list(built.warnings))
+    built = rebuild(recipe, times, allow_unpinned=allow_unpinned, fenced=fenced, timeout=timeout)
+    report = Report(recipe.name, built, layers=peel(puzzle), warnings=list(built.warnings),
+                    commit=recipe.commit or None)
     searched = 0
     for location, readings in _places(puzzle):
         searched += 1
@@ -231,10 +426,11 @@ def verify_puzzle(recipe: Recipe, puzzle: SExp, times: int = 16) -> Report:
     return report
 
 
-def verify_hash(recipe: Recipe, target: bytes, times: int = 16) -> Report:
+def verify_hash(recipe: Recipe, target: bytes, times: int = 16, *, allow_unpinned: bool = False,
+                fenced: bool = True, timeout: float = build.COMPILE_SECONDS) -> Report:
     """Check a bare puzzle hash. It cannot be peeled, so it is compared as it is."""
-    built = rebuild(recipe, times)
-    report = Report(recipe.name, built, warnings=list(built.warnings))
+    built = rebuild(recipe, times, allow_unpinned=allow_unpinned, fenced=fenced, timeout=timeout)
+    report = Report(recipe.name, built, warnings=list(built.warnings), commit=recipe.commit or None)
     pinned = recipe.curry is not None and all(v.pinned for v in recipe.curry)
     for index, mod_hash in enumerate(built.mod_hashes):
         if target == mod_hash:

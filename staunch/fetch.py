@@ -23,12 +23,36 @@ def _rpc(chia: str, command: str, args: dict) -> dict:
                               capture_output=True, text=True, timeout=120)
     except FileNotFoundError:
         raise FetchError(f"no `{chia}` command; install chia-blockchain or pass --chia") from None
+    except subprocess.TimeoutExpired as e:
+        raise FetchError(f"chia rpc {command} gave no reply in {e.timeout:g} seconds") from None
     if done.returncode != 0:
         raise FetchError(f"chia rpc {command} failed: {(done.stderr or done.stdout).strip()}")
-    reply = json.loads(done.stdout)
+    try:
+        reply = json.loads(done.stdout)
+    except json.JSONDecodeError:
+        raise FetchError(f"chia rpc {command}: the reply was not JSON: {done.stdout[:200]!r}") from None
+    if not isinstance(reply, dict):
+        raise FetchError(f"chia rpc {command}: the reply was not a JSON object")
     if not reply.get("success"):
         raise FetchError(f"chia rpc {command}: {reply.get('error', reply)}")
     return reply
+
+
+def _object(command: str, parent: dict, field: str) -> dict:
+    value = parent.get(field)
+    if not isinstance(value, dict):
+        raise FetchError(f"chia rpc {command}: the reply's `{field}` is missing or not an object")
+    return value
+
+
+def _blob(command: str, parent: dict, field: str) -> bytes:
+    value = parent.get(field)
+    if isinstance(value, str):
+        try:
+            return bytes.fromhex(value.strip().removeprefix("0x"))
+        except ValueError:
+            pass
+    raise FetchError(f"chia rpc {command}: the reply's `{field}` is missing or not a hex string")
 
 
 def coin(coin_id: str, chia: str = "chia", max_bytes: int = program.MAX_PUZZLE_BYTES) -> tuple[SExp | None, bytes]:
@@ -40,13 +64,17 @@ def coin(coin_id: str, chia: str = "chia", max_bytes: int = program.MAX_PUZZLE_B
     if len(bytes.fromhex(coin_id.removeprefix("0x"))) != 32:
         raise FetchError("a coin id is 32 bytes (64 hex digits)")
     coin_id = "0x" + coin_id.removeprefix("0x")
-    record = _rpc(chia, "get_coin_record_by_name", {"name": coin_id})["coin_record"]
-    puzzle_hash = bytes.fromhex(record["coin"]["puzzle_hash"].removeprefix("0x"))
+    command = "get_coin_record_by_name"
+    record = _object(command, _rpc(chia, command, {"name": coin_id}), "coin_record")
+    puzzle_hash = _blob(command, _object(command, record, "coin"), "puzzle_hash")
+    if len(puzzle_hash) != 32:
+        raise FetchError(f"chia rpc {command}: the reply's `puzzle_hash` is {len(puzzle_hash)} bytes, not 32")
     if not record.get("spent_block_index"):
         return None, puzzle_hash
-    spend = _rpc(chia, "get_puzzle_and_solution",
-                 {"coin_id": coin_id, "height": record["spent_block_index"]})["coin_solution"]
-    puzzle = program.from_hex(spend["puzzle_reveal"], max_bytes)
+    command = "get_puzzle_and_solution"
+    reply = _rpc(chia, command, {"coin_id": coin_id, "height": record["spent_block_index"]})
+    spend = _object(command, reply, "coin_solution")
+    puzzle = program.from_bytes(_blob(command, spend, "puzzle_reveal"), max_bytes)
     if program.tree_hash(puzzle) != puzzle_hash:
         raise FetchError("the node's puzzle reveal does not hash to the coin's puzzle hash")
     return puzzle, puzzle_hash
