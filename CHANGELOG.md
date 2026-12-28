@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-28)
 
 - Behaviour change: every compile now runs behind a file fence (Linux Landlock,
   kernel 5.13 or later), because the compiler lets a source read and write any
