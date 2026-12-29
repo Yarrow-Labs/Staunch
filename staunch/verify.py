@@ -7,6 +7,8 @@ The steps, in order:
 2. `rebuild`: compile the source many times (a pinned recipe from a fresh export
    of its commit, not the working tree); each distinct program is a
    *variant*. Its *mod hash* is its tree hash, after any `precurry` values.
+   A check that finds no match compiles many more times before it says so
+   (`_compile_and_compare`), because a rare variant is easy to miss.
 3. `verify_puzzle`: search the puzzle for the recipe's code. The search starts
    with the whole puzzle and goes breadth-first through every program curried
    into it, so it finds the code at any depth, inside wrappers Staunch has never
@@ -20,13 +22,17 @@ exactly like one given in full.
 """
 from __future__ import annotations
 
+import collections
 import os
 import subprocess
 import tempfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import IntEnum
+from functools import partial
 from pathlib import Path
+from typing import NamedTuple
 
 from clvm import SExp
 
@@ -90,6 +96,13 @@ class Report:
             "variants": [{"mod_hash": h.hex(), "compiles": v.count, "of": self.build.compiles}
                          for h, v in zip(self.build.mod_hashes, self.build.variants)],
         }
+
+
+# The most compiles a check makes before it answers "no match". A source seen to give more than one
+# program gets the higher limit, since it is the kind that may have another still unseen.
+MAX_COMPILES = 128
+MAX_COMPILES_UNSTABLE = 512
+ROUND = 16      # the fewest compiles in each extra round
 
 
 # --- 1. preflight ----------------------------------------------------------------
@@ -245,9 +258,12 @@ def _unreadable(tree: Path, starts: list[Path], submodules: list[Path]) -> tuple
     return None, None
 
 
-def _compile_commit(recipe: Recipe, times: int, *, fenced: bool = True,
-                    timeout: float = build.COMPILE_SECONDS) -> list[build.Variant]:
-    """Compile the recipe's source as its commit has it."""
+@contextmanager
+def _commit_compiler(recipe: Recipe, *, fenced: bool, timeout: float):
+    """Export the recipe's commit and check it; yield a function that compiles it `times` times.
+
+    Every call compiles the same exported files, which last as long as the context.
+    """
     with _export(recipe) as (tree, root, submodules):
         paths = [recipe.source, *recipe.include]
         source, *include = copies = [root / path.relative_to(recipe.root) for path in paths]
@@ -275,10 +291,14 @@ def _compile_commit(recipe: Recipe, times: int, *, fenced: bool = True,
             raise RecipeError(f"{real_name(found.path)} line {found.line} {found.what}: in a pinned build every "
                               "file must be named by a plain path inside the include folders, without \"..\" or an "
                               "absolute path, because other names can lead outside the commit's own files")
-        try:
-            return build.compile_many(source, include, times, readable=tree, fenced=fenced, timeout=timeout)
-        except build.BuildError as e:   # name the real files, not the scratch copies
-            raise type(e)(str(e).replace(str(root), str(recipe.root))) from None
+
+        def compile_times(times: int) -> list[build.Variant]:
+            try:
+                return build.compile_many(source, include, times, readable=tree, fenced=fenced, timeout=timeout)
+            except build.BuildError as e:   # name the real files, not the scratch copies
+                raise type(e)(str(e).replace(str(root), str(recipe.root))) from None
+
+        yield compile_times
 
 
 def _refuse_silent_substitutes(recipe: Recipe) -> None:
@@ -304,27 +324,96 @@ def _refuse_silent_substitutes(recipe: Recipe) -> None:
                           f"because otherwise {instead}")
 
 
-def rebuild(recipe: Recipe, times: int = 16, *, allow_unpinned: bool = False, fenced: bool = True,
-            timeout: float = build.COMPILE_SECONDS) -> Build:
+@contextmanager
+def _compiler(recipe: Recipe, *, allow_unpinned: bool, fenced: bool, timeout: float):
+    """Check the recipe once; yield (compile, warnings, pinned).
+
+    `compile(times)` compiles the source `times` times and returns the variants.
+    """
     warnings, pinned = _preflight(recipe, allow_unpinned=allow_unpinned)
     if pinned:
-        variants = _compile_commit(recipe, times, fenced=fenced, timeout=timeout)
+        with _commit_compiler(recipe, fenced=fenced, timeout=timeout) as compile_times:
+            yield compile_times, warnings, pinned
     else:
         if fenced:
             _refuse_silent_substitutes(recipe)
-        variants = build.compile_many(recipe.source, recipe.include, times, readable=recipe.root, fenced=fenced,
-                                      timeout=timeout)
+        yield (partial(build.compile_many, recipe.source, recipe.include, readable=recipe.root, fenced=fenced,
+                       timeout=timeout), warnings, pinned)
+
+
+def _built(recipe: Recipe, variants: list[build.Variant], warnings: list[str], pinned: bool, fenced: bool) -> Build:
+    """The `Build` for every compile made so far."""
+    warnings = list(warnings)
     precurry = [v.hash for v in recipe.precurry]
     mod_hashes = []
     for variant in variants:
         code_hash = program.tree_hash(program.from_bytes(variant.program))
         mod_hashes.append(program.curried_hash(code_hash, precurry) if precurry else code_hash)
+    built = Build(variants, mod_hashes, warnings, pinned, fenced)
     if len(variants) > 1:
-        counts = ", ".join(f"{h.hex()[:12]}… ({v.count} of {times})" for h, v in zip(mod_hashes, variants))
-        warnings.append(f"this source is unstable: {times} compiles gave {len(variants)} different programs: {counts}")
+        counts = ", ".join(f"{h.hex()[:12]}… ({v.count} of {built.compiles})" for h, v in zip(mod_hashes, variants))
+        warnings.append(f"this source is unstable: {built.compiles} compiles gave {len(variants)} different "
+                        f"programs: {counts}")
     if not fenced:
         warnings.append("the compile was not fenced, so the source could read and write files on this machine")
-    return Build(variants, mod_hashes, warnings, pinned, fenced)
+    return built
+
+
+def rebuild(recipe: Recipe, times: int = 16, *, allow_unpinned: bool = False, fenced: bool = True,
+            timeout: float = build.COMPILE_SECONDS) -> Build:
+    with _compiler(recipe, allow_unpinned=allow_unpinned, fenced=fenced, timeout=timeout) as (compile_times,
+                                                                                              warnings, pinned):
+        return _built(recipe, compile_times(times), warnings, pinned, fenced)
+
+
+def _merge(old: list[build.Variant], new: list[build.Variant]) -> list[build.Variant]:
+    """The variants of both sets of compiles together, most common first."""
+    counts = collections.Counter()
+    for variant in [*old, *new]:
+        counts[variant.program] += variant.count
+    return [build.Variant(p, n) for p, n in counts.most_common()]
+
+
+class _Found(NamedTuple):
+    """The best answer a comparison gave."""
+    result: Result = Result.NO_MATCH
+    location: list[str] | None = None
+    mod_hash: bytes | None = None       # of the variant that matched
+    details: tuple[str, ...] | list[str] = ()
+
+
+def _compile_and_compare(recipe: Recipe, times: int, compare: Callable[[list[bytes]], _Found], *,
+                         again: bool = True, most: int | None, on_more: Callable[[int, int], None] | None,
+                         allow_unpinned: bool, fenced: bool, timeout: float) -> tuple[Build, _Found]:
+    """Compile and compare, `times` times and then in further rounds, until something matches or a limit is reached.
+
+    `compare` is given the mod hashes not seen before. `again=False` stops after
+    one round. `most` replaces both limits. `on_more(done, limit)` is called when
+    a second round starts, and again if the limit then goes up.
+    """
+    with _compiler(recipe, allow_unpinned=allow_unpinned, fenced=fenced, timeout=timeout) as (compile_times,
+                                                                                              warnings, pinned):
+        variants = compile_times(times)
+        seen: set[bytes] = set()
+        said = None         # the limit last given to `on_more`
+        while True:
+            built = _built(recipe, variants, warnings, pinned, fenced)
+            if new := [h for h in built.mod_hashes if h not in seen]:
+                found = compare(new)
+                if found.result != Result.NO_MATCH:
+                    break
+                seen.update(new)
+            limit = most
+            if limit is None:
+                limit = MAX_COMPILES_UNSTABLE if len(variants) > 1 else MAX_COMPILES
+            if not again or built.compiles >= limit:
+                break
+            if on_more and limit != said:
+                on_more(built.compiles, limit)
+                said = limit
+            # At least ROUND at a time, so that a small `times` does not run them one by one.
+            variants = _merge(variants, compile_times(min(max(times, ROUND), limit - built.compiles)))
+    return built, found
 
 
 # --- 3. compare ------------------------------------------------------------------
@@ -401,56 +490,87 @@ def _places(puzzle: SExp):
                     queue.append((value, location + [f"{name_of(code_hash)}, curried value {index}"]))
 
 
+def _how_far(built: Build) -> str:
+    """What a "no match" rests on: it covers only the programs the compiles happened to give."""
+    looked = f"not found in {built.compiles} compile{'s' if built.compiles > 1 else ''}"
+    if len(built.variants) == 1:
+        return f"{looked}, which gave one program; that is not proof the source has no other"
+    return f"{looked}, which gave {len(built.variants)} different programs; another one not seen is still possible"
+
+
+def _report(recipe: Recipe, built: Build, found: _Found, **more) -> Report:
+    return Report(recipe.name, built, found.result, location=found.location,
+                  variant=None if found.mod_hash is None else built.mod_hashes.index(found.mod_hash),
+                  details=list(found.details), warnings=list(built.warnings), commit=recipe.commit or None, **more)
+
+
 def verify_puzzle(recipe: Recipe, puzzle: SExp, times: int = 16, *, allow_unpinned: bool = False,
-                  fenced: bool = True, timeout: float = build.COMPILE_SECONDS) -> Report:
-    """Search a revealed puzzle for the recipe's code, at any depth."""
-    built = rebuild(recipe, times, allow_unpinned=allow_unpinned, fenced=fenced, timeout=timeout)
-    report = Report(recipe.name, built, layers=peel(puzzle), warnings=list(built.warnings),
-                    commit=recipe.commit or None)
+                  fenced: bool = True, timeout: float = build.COMPILE_SECONDS, most: int | None = None,
+                  on_more: Callable[[int, int], None] | None = None) -> Report:
+    """Search a revealed puzzle for the recipe's code, at any depth.
+
+    See `_compile_and_compare` for `most` and `on_more`.
+    """
     searched = 0
-    for location, readings in _places(puzzle):
-        searched += 1
-        if searched > MAX_PLACES:
-            report.warnings.append(f"the search stopped after {MAX_PLACES} places; a match deeper in was not looked for")
-            break
-        for index, mod_hash in enumerate(built.mod_hashes):   # most common variant first
-            result, details = _compare_place(recipe, readings, mod_hash)
-            if result > report.result:
-                report.result, report.location, report.variant, report.details = result, location, index, details
-        if report.result == Result.MATCH:
-            break                                               # nothing can beat it
+
+    def search(mod_hashes: list[bytes]) -> _Found:
+        nonlocal searched
+        best, searched = _Found(), 0
+        for location, readings in _places(puzzle):
+            searched += 1
+            if searched > MAX_PLACES:
+                break
+            for mod_hash in mod_hashes:                         # most common variant first
+                result, details = _compare_place(recipe, readings, mod_hash)
+                if result > best.result:
+                    best = _Found(result, location, mod_hash, details)
+            if best.result == Result.MATCH:
+                break                                           # nothing can beat it
+        return best
+
+    layers = peel(puzzle)
+    built, found = _compile_and_compare(recipe, times, search, most=most, on_more=on_more,
+                                        allow_unpinned=allow_unpinned, fenced=fenced, timeout=timeout)
+    report = _report(recipe, built, found, layers=layers)
+    if searched > MAX_PLACES:
+        report.warnings.append(f"the search stopped after {MAX_PLACES} places; a match deeper in was not looked for")
     if report.result == Result.NO_MATCH:
-        report.details.append(f"the recipe's code is not anywhere in this puzzle ({searched} places searched)")
+        report.details += [_how_far(built),
+                           f"the recipe's code is not anywhere in this puzzle ({searched} places searched)"]
     elif report.variant:
         report.warnings.append(f"the match is with variant {report.variant + 1}, not the most common build")
     return report
 
 
 def verify_hash(recipe: Recipe, target: bytes, times: int = 16, *, allow_unpinned: bool = False,
-                fenced: bool = True, timeout: float = build.COMPILE_SECONDS) -> Report:
+                fenced: bool = True, timeout: float = build.COMPILE_SECONDS, most: int | None = None,
+                on_more: Callable[[int, int], None] | None = None) -> Report:
     """Check a bare puzzle hash. It cannot be peeled, so it is compared as it is."""
-    built = rebuild(recipe, times, allow_unpinned=allow_unpinned, fenced=fenced, timeout=timeout)
-    report = Report(recipe.name, built, warnings=list(built.warnings), commit=recipe.commit or None)
-    pinned = recipe.curry is not None and all(v.pinned for v in recipe.curry)
-    for index, mod_hash in enumerate(built.mod_hashes):
-        if target == mod_hash:
-            if recipe.curry:
-                report.result = Result.VALUES_DIFFER
-                report.details.append("the hash is the code with nothing curried; the recipe expects values")
-            else:
-                report.result = Result.CODE_MATCH if recipe.curry is None else Result.MATCH
-                report.details.append("the hash is the code itself, with nothing curried")
-        elif recipe.curry and pinned and target == program.curried_hash(mod_hash, [v.hash for v in recipe.curry]):
-            report.result = Result.MATCH
-            report.details.append("the hash is the code with the recipe's values curried in")
-        else:
-            continue
-        report.variant = index
-        break
+    open_values = any(not v.pinned for v in recipe.curry or [])
+
+    def compare(mod_hashes: list[bytes]) -> _Found:
+        for mod_hash in mod_hashes:
+            if target == mod_hash:
+                if recipe.curry:
+                    return _Found(Result.VALUES_DIFFER, mod_hash=mod_hash,
+                                  details=["the hash is the code with nothing curried; the recipe expects values"])
+                return _Found(Result.CODE_MATCH if recipe.curry is None else Result.MATCH, mod_hash=mod_hash,
+                              details=["the hash is the code itself, with nothing curried"])
+            if recipe.curry and not open_values \
+                    and target == program.curried_hash(mod_hash, [v.hash for v in recipe.curry]):
+                return _Found(Result.MATCH, mod_hash=mod_hash,
+                              details=["the hash is the code with the recipe's values curried in"])
+        return _Found()
+
+    # With values left open the full hash cannot be worked out, so more compiles would not find it.
+    built, found = _compile_and_compare(recipe, times, compare, again=not open_values, most=most, on_more=on_more,
+                                        allow_unpinned=allow_unpinned, fenced=fenced, timeout=timeout)
+    report = _report(recipe, built, found)
     if report.result == Result.NO_MATCH:
         report.details.append("no match. A hash cannot be unwrapped, so if the coin is wrapped (a CAT, a "
                               "singleton) check a revealed puzzle instead, or the inner puzzle's hash")
-        if recipe.curry and not pinned:
+        if open_values:
             report.details.append("the recipe leaves some values open, and a hash can only be checked "
                                   "against a recipe that pins every value")
+        report.details.append(_how_far(built))
     return report

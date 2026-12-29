@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from staunch import program
+from staunch import program, verify
 
 FIXTURES = Path(__file__).parent / "fixtures"
 CHIA = FIXTURES / "chia_puzzles"
@@ -37,3 +37,13 @@ def write_recipe(folder: Path, recipe: str, **changes) -> Path:
     path = folder / f"{recipe}.test.json"
     path.write_text(json.dumps(raw))
     return path
+
+
+@pytest.fixture(autouse=True)
+def few_compiles(monkeypatch):
+    """No extra compiles before "no match" in the tests of other things: one round, as quick as before.
+
+    test_unstable.py puts the real limits back.
+    """
+    monkeypatch.setattr(verify, "MAX_COMPILES", 1)
+    monkeypatch.setattr(verify, "MAX_COMPILES_UNSTABLE", 1)

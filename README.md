@@ -80,6 +80,12 @@ Staunch exits 2 when it refuses to run, for example with the wrong compiler
 version, a checkout at the wrong commit, or a compile it cannot fence. It never
 guesses.
 
+A source that compiles to more than one program can give the code on chain only
+now and then. So before `verify` answers **NO MATCH** for code it did not find,
+it compiles many more times: up to 128, or 512 once it has seen two programs.
+That makes such an answer slower, and it says how far it looked. See
+[Checking a contract](https://github.com/Yarrow-Labs/Staunch/blob/main/docs/guide.md#no-match-and-unstable-sources).
+
 With `--strict`, Staunch exits 3 when the result is a match but the source
 compiles to more than one program (an "unstable" source). Without `--strict`,
 that case is only a warning and the exit code stays 0.
@@ -102,15 +108,15 @@ that case is only a warning and the exit code stays 0.
   Staunch searches every layer, including wrappers it has never seen, and
   code whose values were curried in more than one step.
 - **The compiler is not always deterministic.** It can turn one source into
-  more than one program. Staunch compiles each source many times and reports
-  every result it gets.
+  more than one program. Staunch compiles each source many times, more when
+  nothing matches, and reports every result it gets.
 - **How you call the compiler matters.** The `run` command builds Chia's own
   CAT2 source into different bytes from the published puzzle. Staunch uses
   the same compiler function as Chia's build, and reproduces it exactly.
 
 ## Status
 
-Version 0.2.0. Tested on 115 puzzles from Chia, TibetSwap and warp.green, and on
+Version 0.2.1. Tested on 115 puzzles from Chia, TibetSwap and warp.green, and on
 live mainnet coins of 32 of them. See [CHANGELOG.md](https://github.com/Yarrow-Labs/Staunch/blob/main/CHANGELOG.md).
 
 ## Licence
