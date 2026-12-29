@@ -1,0 +1,1 @@
+(mod (A B C) (include *standard-cl-23.1*) (defun k (X Y) (if X (k (r 1) (sha256 X (f (r (r X))))) (let ((v1 (sha256 (f X) X)) (v2 (f (r X)))) (let ((v3 (f (r (r X))))) (let ((v4 (sha256 2 v2))) (sha256 1 (sha256 v4 v2) (r X))))))) (k B C))

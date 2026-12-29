@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1 (2026-12-29)
+
+- Fixed: `verify` could answer "no match" for a source that compiles to more
+  than one program, when the one on chain did not come up. After a first round
+  of `-n` compiles with no match, it now compiles on, up to 128 times, or 512
+  once it has seen two programs, and says on stderr that it is doing so.
+- Behaviour change: a "no match" is now slower, and says how many compiles it
+  made and how many programs they gave. `--max-compiles N` sets the limit.
+  `build` still compiles exactly `-n` times. The library's `verify_puzzle` and
+  `verify_hash` behave the same way, and take `most` and `on_more`.
+
 ## 0.2.0 (2026-12-28)
 
 - Behaviour change: every compile now runs behind a file fence (Linux Landlock,

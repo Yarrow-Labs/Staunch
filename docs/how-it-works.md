@@ -54,6 +54,19 @@ what it trusts, what it cannot tell you, and where each step lives in the code.
    The kernel enforces this, and it cannot be lifted. The process first tries it
    on a test file. If the fence cannot be put up or does not hold, nothing is
    compiled (exit 2). `--unfenced` compiles without it.
+   **More compiles before "no match"** (`verify._compile_and_compare`).
+   `verify` compares after the first N compiles. Only if nothing matches, it
+   compiles in further rounds of N (at least 16) and compares the programs it had not
+   seen, until something matches or it has made `MAX_COMPILES` (128) compiles,
+   or `MAX_COMPILES_UNSTABLE` (512) once it has seen more than one program.
+   `--max-compiles` replaces both. A pinned build compiles the same export in
+   every round. A compile that fails or times out in any round is a refusal,
+   never "no match". The reason is a compiler step that visits helper functions
+   in random order and can settle on different sizes
+   ([chialisp issue 582](https://github.com/Chia-Network/chialisp/issues/582)).
+   A hash check of a recipe that leaves listed values open has one round: it
+   cannot work out the full hash, however often it compiles. `build` always
+   compiles exactly N times.
 4. **Get the target** (`staunch/fetch.py`, or the command line). A revealed
    puzzle in hex, a coin from a node, or a bare puzzle hash. A node's answer is
    checked: the revealed puzzle must hash to the coin's puzzle hash. A puzzle
@@ -157,9 +170,11 @@ puzzle (it is only hashed and taken apart, never run).
   it refuses a recipe whose source or include folders reach one, and a `..`
   step that could climb into one. Check that project on its own.
 - **Values the recipe leaves open.** They are shown, not judged.
-- **Rare compiler variants.** N compiles find a variant that appears half the
-  time almost surely, but not one that appears once in a thousand. Raise `-n`
-  for a deeper check.
+- **Rare compiler variants.** A "no match" covers only the programs the
+  compiles happened to give. A program that one compile in 8 gives is missed by
+  16 compiles about 12% of the time, and almost never by 128; one in 120 is
+  missed 87% of the time by 16, 34% by 128 and 1.4% by 512. Raise
+  `--max-compiles` for a deeper check, or `-n` with `build`.
 - **What a hash wraps.** A bare puzzle hash cannot be unwrapped. A hash check
   also assumes the recipe's `curry` values were curried in one step on top of
   the mod hash; for a puzzle curried in more steps, put the inner steps'
@@ -196,6 +211,7 @@ compile behind the fence, so they need Linux with Landlock:
 | `test_scan.py` | The text scan for file names: every way of writing one, comments and strings, broken text. Compiles nothing |
 | `test_fence.py` | The fence against sources that attack it, each also compiled unfenced as a control; a fence that fails or does nothing; unpinned names that could be silently swapped |
 | `test_timeout.py` | The time limit: the process is gone, queued compiles do not start, bad limits |
+| `test_unstable.py` | The extra compiles before "no match", with a scripted compiler: where they stop, what is counted, the same export in every round; and one real unstable source |
 | `test_cli.py` | The command line, `--coin` through a stand-in node, including one whose answer is wrong |
 
 ## The compiler findings behind the design

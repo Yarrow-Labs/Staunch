@@ -102,6 +102,39 @@ Build: 16 compiles, one program (stable)
 | NO MATCH, different values | Right code, but a value differs (named in the report) | Find out why. A different asset id, owner or setting may be a different contract |
 | NO MATCH | The recipe's code is nowhere in this coin's puzzle | Don't rely on that source for this coin. Check you have the right recipe and coin |
 
+### "No match" and unstable sources
+
+Some sources compile to more than one program, at random: one compiler step
+visits helper functions in random order and can settle on different sizes for
+the result ([chialisp issue 582](https://github.com/Chia-Network/chialisp/issues/582)).
+This happens with dialect `*standard-cl-23*` and later. The code on chain may be
+a program that comes up only now and then, so a few compiles that all miss it do
+not show that the source is wrong.
+
+So when the first `-n` compiles give no match, `verify` keeps compiling, `-n` at
+a time (at least 16), until something matches or it reaches 128 compiles in
+all, or 512 once it has seen more than one program. It says so on stderr when it
+starts, and again if the limit goes up. The chance of missing a program that one compile in 8, or one in 120, gives:
+
+| Compiles | 1 in 8 | 1 in 120 |
+|---|---|---|
+| 16 | 12% | 87% |
+| 128 | almost never | 34% |
+| 512 | almost never | 1.4% |
+
+A source seen to give only one program stops at 128, so a rare second program
+has to show up by then for the check to go on to 512.
+
+A final "no match" says how many compiles it made and how many programs they
+gave. It is never proof that no other program exists. `--max-compiles N` sets
+one limit in place of both; raise it to look further.
+
+The price is time: a "no match" now takes about 8 times as long as a match, or
+about 32 times for an unstable source. A match found in the first `-n` compiles,
+or a value that differs, takes no longer than before. A `--hash` check of a
+recipe that lists values and leaves some open also stops after `-n`, because
+more compiles cannot give it a match.
+
 Add `--json` for the same report as JSON, for scripts and services. The exit
 code is the same as without it.
 
@@ -151,7 +184,8 @@ follow a recipe exactly. It never guesses its way round a problem.
 ## 5. Warnings worth reading
 
 - **"this source is unstable"**: the compiler turned the source into more than
-  one program. Staunch checks against all of them and says which one matched.
+  one program. Staunch checks against all the ones it saw and says which one
+  matched.
   It is not a sign of foul play: it is a known compiler behaviour. But a
   project should fix it, because users' tools may build a different variant.
   Use `--strict` to make it an error (exit 3).
@@ -169,7 +203,7 @@ follow a recipe exactly. It never guesses its way round a problem.
 ```
 staunch build  RECIPE [--root DIR] [-n N] [--compile-timeout SECONDS] [--strict] [--allow-unpinned] [--unfenced]
 staunch verify RECIPE [--root DIR] [-n N] [--compile-timeout SECONDS] [--strict] [--allow-unpinned] [--unfenced]
-               [--json] [--chia PATH] [--max-puzzle-bytes N]
+               [--max-compiles N] [--json] [--chia PATH] [--max-puzzle-bytes N]
                (--puzzle HEX | --puzzle-file FILE | --coin COIN_ID | --hash PUZZLE_HASH)
 ```
 
@@ -178,7 +212,11 @@ staunch verify RECIPE [--root DIR] [-n N] [--compile-timeout SECONDS] [--strict]
   under this folder, including files such as `.env` or `.git`, so do not point
   it at your home folder.
 - `-n N`: compiles per check. Default 16. More finds rarer variants and takes
-  longer.
+  longer. `build` compiles exactly this many times; `verify` compiles more if
+  nothing matches.
+- `--max-compiles N` (`verify` only): the most compiles before answering "no
+  match", in place of both 128 and 512. With N no larger than `-n`, there are no
+  extra compiles. See [No match and unstable sources](#no-match-and-unstable-sources).
 - `--compile-timeout SECONDS`: stop a compile that takes longer than this, and
   refuse (exit 2). Default 600. The limit is per compile, not for the whole run.
   After one fails, no more are started.

@@ -141,13 +141,31 @@ Turning one inline helper into a `defun`, or passing values to a named function
 instead of a multi-binding `assign`, has fixed every case seen so far. Run
 `staunch build --strict -n 64` until you get one hash.
 
+The cause is a compiler step that visits helper functions in random order and
+can settle on different sizes for the result
+([chialisp issue 582](https://github.com/Chia-Network/chialisp/issues/582)). A
+program can be rare enough for a few compiles to miss it, so **check with
+`staunch build -n 128` before launch**.
+
+In one reported example, changing a `defun-inline` to `defun` made the source
+stable. Such a change may also change the program, and so its hash: make it
+before launch, not after.
+
+**Publish the exact compiled program with your source.** Users can then check a
+coin against what you deployed even if their compiles rarely give it.
+
+`staunch verify` compiles up to 128 times, or 512 once it has seen two
+programs, before it answers "no match" (`--max-compiles N` changes that). This
+makes a "no match" slower, and still does not rule out a rarer program.
+
 Each compile is stopped after 600 seconds. If yours is slower, tell your users
 to pass `--compile-timeout SECONDS`.
 
 ## 6. Publishing checklist
 
 - [ ] The recipe names the commit your deployment was built from.
-- [ ] `staunch build --strict` gives exactly one hash, and it is your deployed mod hash.
+- [ ] `staunch build --strict -n 128` gives exactly one hash, and it is your deployed mod hash.
+- [ ] The exact compiled program is published with the source.
 - [ ] `staunch verify` against a real spent coin gives MATCH.
 - [ ] Every value that makes the contract yours is pinned; open slots are only per-coin values.
 - [ ] Link the recipe from your README, so users can find it.

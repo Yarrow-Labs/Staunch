@@ -17,7 +17,7 @@ import math
 import sys
 from pathlib import Path
 
-from . import __version__, build, fetch, program
+from . import __version__, build, fetch, program, verify
 from .recipe import RecipeError, load
 from .verify import Report, Result, rebuild, verify_hash, verify_puzzle
 
@@ -74,6 +74,22 @@ def _seconds(text: str) -> float:
     return value
 
 
+def _count(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be a whole number of at least 1, not {text!r}")
+    return value
+
+
+def _say_more(done: int, limit: int) -> None:
+    """A check is taking longer; stderr, so that stdout holds only the report."""
+    print(f"No match in {done} compile{'s' if done > 1 else ''}; compiling up to {limit} times in case the source "
+          "compiles more than one way.", file=sys.stderr, flush=True)
+
+
 def cmd_build(args) -> int:
     built = rebuild(load(args.recipe, args.root), args.n, allow_unpinned=args.allow_unpinned,
                     fenced=not args.unfenced, timeout=args.compile_timeout)
@@ -86,7 +102,8 @@ def cmd_build(args) -> int:
 
 def cmd_verify(args) -> int:
     recipe = load(args.recipe, args.root)
-    opts = {"allow_unpinned": args.allow_unpinned, "fenced": not args.unfenced, "timeout": args.compile_timeout}
+    opts = {"allow_unpinned": args.allow_unpinned, "fenced": not args.unfenced, "timeout": args.compile_timeout,
+            "most": args.max_compiles, "on_more": _say_more}
     if args.coin:
         puzzle, puzzle_hash = fetch.coin(args.coin, args.chia, args.max_puzzle_bytes)
         if puzzle is None:
@@ -135,6 +152,10 @@ def parser() -> argparse.ArgumentParser:
     target.add_argument("--puzzle-file", metavar="FILE", help="a file holding a revealed puzzle in hex")
     target.add_argument("--coin", metavar="COIN_ID", help="a coin id (needs a synced full node and the chia command)")
     target.add_argument("--hash", metavar="PUZZLE_HASH", help="a puzzle hash")
+    v.add_argument("--max-compiles", type=_count, metavar="N",
+                   help='the most compiles before answering "no match"; -n or less means no more than -n '
+                        f"(default {verify.MAX_COMPILES}, or {verify.MAX_COMPILES_UNSTABLE} once the source has "
+                        "given more than one program)")
     v.add_argument("--chia", default="chia", metavar="PATH", help="the chia command to use with --coin (default: chia)")
     v.add_argument("--max-puzzle-bytes", type=int, default=program.MAX_PUZZLE_BYTES, metavar="N",
                    help=f"refuse a puzzle longer than N bytes (default {program.MAX_PUZZLE_BYTES:,})")
