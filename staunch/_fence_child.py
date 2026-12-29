@@ -8,6 +8,8 @@ The fence lets it read only the project's own files (the source, the include
 folders and the job's `readable` folder) and write only a scratch folder.
 The kernel enforces it, and it cannot be lifted once it is up.
 
+The sealed box (`_box_child.py`) puts itself behind the same fence, with no scratch folder.
+
 Exit codes, the only thing about the fence the parent trusts (a source can
 write to stdout and stderr): 0 compiled, 3 compile error, 4 no fence.
 """
@@ -65,8 +67,8 @@ def landlock_abi() -> int:
     return _call("probing Landlock", CREATE_RULESET, None, ctypes.c_size_t(0), ctypes.c_uint32(1))
 
 
-def restrict(read: list[str], write: str) -> int:
-    """Let this thread, and all it starts, read `read` and read and write `write` only."""
+def restrict(read: list[str], write: str | None) -> int:
+    """Let this thread, and all it starts, read `read` and read and write `write` (None: nothing) only."""
     abi = landlock_abi()
     fs = (1 << 13) - 1
     if abi >= 2:
@@ -82,7 +84,8 @@ def restrict(read: list[str], write: str) -> int:
     rules = _call("creating the ruleset", CREATE_RULESET, ctypes.byref(attr), ctypes.c_size_t(size), ctypes.c_uint32(0))
     try:
         allowed = [(path, READ_FILE | READ_DIR) for path in read]
-        allowed.append((write, READ_FILE | READ_DIR | WRITE_FILE | MAKE_REG | REMOVE_FILE | TRUNCATE))
+        if write is not None:
+            allowed.append((write, READ_FILE | READ_DIR | WRITE_FILE | MAKE_REG | REMOVE_FILE | TRUNCATE))
         for path, access in allowed:
             try:
                 fd = os.open(path, os.O_PATH | os.O_CLOEXEC)   # follows symlinks: the rule is on the target
@@ -113,7 +116,7 @@ def _refused(path, flags) -> bool:
     return False
 
 
-def fence(read: list[str], write: str, canary: str) -> int:
+def fence(read: list[str], write: str | None, canary: str) -> int:
     """`restrict`, then prove it on `canary`, a file that could be read and written until now."""
     landlock_abi()      # first, so a machine without Landlock is told just that
     if len(os.listdir("/proc/self/task")) != 1:

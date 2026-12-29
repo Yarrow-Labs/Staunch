@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.3.0 (not released yet)
+
+- Behaviour change: a recipe that names `clvm_tools_rs 0.4.0` now compiles in a
+  sealed box: the same compiler, built as a WebAssembly module that comes with
+  Staunch, in a sandbox that holds the project's own files, read-only, and
+  nothing else. It runs behind the file fence as before, so a hostile source
+  would have to get through both. The programs are the same as before. The
+  installed `clvm_tools_rs` is not used, so its version no longer matters there.
+  Recipes that name an older version use the installed compiler, as before.
+- Behaviour change: the box runs on x86_64 Linux only. Where it cannot run,
+  Staunch refuses (exit 2) and never changes to another compiler by itself. The
+  new `--fence-only` uses the installed compiler behind the fence, as 0.2 did.
+  `--unfenced` means what it did: neither fence nor box. The two exclude each
+  other.
+- Behaviour change: in the box, a source or include file reached through an
+  absolute symlink, or through one that leaves the project, stops the compile
+  (exit 2), even if the link leads back inside. So does a file you may not read.
+  The compiler alone would take such a file as missing, and could silently use
+  another one of the same name.
+- Behaviour change: a compile in the box may use 1024 MB of memory.
+  `--compile-memory MB` changes the limit, up to 4096. A compile that runs out of
+  memory, stack or time, or is refused a file, is a refusal (exit 2) with its own
+  message, never "no match".
+- Fixed: if Staunch itself crashed, for example on a recipe nested too deeply to
+  read, it exited with 1, the code for "no match". It now exits with 2, and still
+  shows what went wrong.
+- In the box, a source that builds its own file path into its program gives the
+  same program wherever the project is. Its path there starts with
+  `/staunch-sealed-project`.
+- After a compile in the box fails, those still running are stopped as well.
+- Reports have a `Box:` line and `--json` has `sealed`. In the library, `rebuild`,
+  `verify_puzzle` and `verify_hash` take `sealed` and `memory`.
+- New dependency on x86_64 Linux: `wasmtime` 51.0.0.
+- `compiler/` rebuilds the module from the compiler's own source, byte for byte.
+  Every release is checked that way before it is published. The licences of what
+  the module contains are in `staunch/chialisp-wasi.LICENSES.txt`.
+
 ## 0.2.1 (2026-12-29)
 
 - Fixed: `verify` could answer "no match" for a source that compiles to more

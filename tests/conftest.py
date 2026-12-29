@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from staunch import program, verify
+from staunch import box, program, verify
 
 FIXTURES = Path(__file__).parent / "fixtures"
 CHIA = FIXTURES / "chia_puzzles"
@@ -37,6 +37,12 @@ def write_recipe(folder: Path, recipe: str, **changes) -> Path:
     path = folder / f"{recipe}.test.json"
     path.write_text(json.dumps(raw))
     return path
+
+
+@pytest.fixture
+def native(monkeypatch):
+    """Recipes compile with the installed compiler, as if the box held some other version."""
+    monkeypatch.setattr(box, "VERSION", "0.0.0")
 
 
 @pytest.fixture(autouse=True)

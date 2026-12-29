@@ -1,6 +1,9 @@
 # The source archive carries everything needed to run the tests and read the docs.
 include CHANGELOG.md CONTRIBUTING.md
 recursive-include docs *.md
+# How the compiler module in staunch/ is built.
+include compiler/README.md compiler/build.sh compiler/SHA256 compiler/Cargo.toml compiler/Cargo.lock
+recursive-include compiler/src *.rs
 recursive-include examples *.json *.hex
 recursive-include tests *.py *.json *.md *.clsp *.clib *.hex LICENSE
 global-exclude __pycache__ *.py[cod]

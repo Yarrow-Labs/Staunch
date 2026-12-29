@@ -1,6 +1,7 @@
 # Test on every push and pull request. Publish to PyPI when a version tag
-# (v0.1.1, ...) is pushed, and only if the tests pass and the tag matches the
-# version in pyproject.toml. Publishing uses PyPI Trusted Publishing: no token.
+# (v0.1.1, ...) is pushed, and only if the tests pass, the compiler module can be
+# rebuilt from its source to the very same file, and the tag matches the version in
+# pyproject.toml. Publishing uses PyPI Trusted Publishing: no token.
 name: tests and release
 
 on:
@@ -24,8 +25,22 @@ jobs:
       - run: pip install -e '.[test]' clvm_tools_rs==0.4.0
       - run: pytest
 
+  # Rebuild the compiler module of the sealed box and compare it with the one in the repository,
+  # which is the one that gets packaged.
+  compiler:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false      # the build runs code from other projects
+      # Fails by itself if the rebuilt module is not the one in compiler/SHA256.
+      - run: compiler/build.sh "$RUNNER_TEMP/compiler-build"
+      - run: cmp "$RUNNER_TEMP/compiler-build/chialisp-wasi.wasm" staunch/chialisp-wasi.wasm
+
   build:
-    needs: test
+    needs: [test, compiler]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

@@ -7,7 +7,7 @@ import sys
 import pytest
 
 from conftest import CHIA, MAINNET, TIMES, write_recipe
-from staunch import program
+from staunch import cli, program
 from staunch.cli import main
 from test_fence import child_with, needs_landlock
 from test_verify import commit_all, git, skip_inside_git
@@ -239,7 +239,7 @@ def test_unfenced_is_reported(chia_copy, capsys):
 
 
 @pytest.mark.parametrize("command", ["build", "verify"])
-def test_no_fence_is_a_refusal_that_unfenced_gets_past(command, monkeypatch, capsys):
+def test_no_fence_is_a_refusal_that_unfenced_gets_past(command, monkeypatch, capsys, native):
     child_with(monkeypatch, 'def landlock_abi():\n    raise FenceError("no Landlock here")')
     args = [command, str(CHIA / "cat_v2.recipe.json"), "-n", str(TIMES)]
     if command == "verify":
@@ -248,3 +248,27 @@ def test_no_fence_is_a_refusal_that_unfenced_gets_past(command, monkeypatch, cap
     err = capsys.readouterr().err
     assert err.startswith("Refused: ") and "no Landlock here" in err and "--unfenced" in err
     assert main([*args, "--unfenced"]) == 0
+
+
+# --- Staunch itself breaking down ----------------------------------------------
+
+@pytest.mark.parametrize("error", [MemoryError(), RecursionError("too deep"), RuntimeError("a bug"), KeyError("x")],
+                         ids=lambda e: type(e).__name__)
+@pytest.mark.parametrize("command", ["build", "verify"])
+def test_a_crash_is_never_the_no_match_code(command, error, monkeypatch, capsys):
+    def crash(*args, **kwargs):
+        raise error
+    monkeypatch.setattr(cli, "rebuild" if command == "build" else "verify_hash", crash)
+    args = [command, str(CHIA / "cat_v2.recipe.json")] + (["--hash", "00" * 32] if command == "verify" else [])
+    assert main(args) == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "Traceback" in err and type(error).__name__ in err       # what went wrong is still shown
+    assert err.splitlines()[-1].startswith("Refused: Staunch itself broke down")
+
+
+def test_a_recipe_nested_too_deeply_to_read_is_refused(tmp_path):
+    recipe = tmp_path / "deep.json"
+    recipe.write_text("[" * 200_000)
+    done = subprocess.run([sys.executable, "-m", "staunch", "build", str(recipe)], capture_output=True, text=True)
+    assert done.returncode == 2, done.stderr

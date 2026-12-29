@@ -10,6 +10,7 @@ from staunch.cli import main, parser
 from staunch.recipe import load
 from test_verify import commit_all, git
 
+pytestmark = pytest.mark.usefixtures("native")     # test_box.py has the box's own tests
 LIMIT = 1       # seconds: enough for the child to start and write its pid
 SLEEP = "time.sleep(60)"
 

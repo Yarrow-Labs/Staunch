@@ -4,16 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "staunch"
-version = "0.2.1"
+version = "0.3.0"
 description = "Check that a Chialisp contract's published source is the code on chain"
 authors = [{ name = "Yarrow Labs" }]
 readme = "README.md"
 license = "Apache-2.0"
+# The second file is the licences of what the shipped compiler module contains.
+license-files = ["LICENSE", "staunch/chialisp-wasi.LICENSES.txt"]
 requires-python = ">=3.10"
 # Later compilers ship as `chialisp`, with new ways of reading files, so moving to one is a deliberate step.
 dependencies = [
   "clvm>=0.9.10",
   "clvm_tools_rs>=0.1.48,<=0.4.0",
+  # Runs the sealed box. Pinned exactly: the box uses a setting that wasmtime's Python package does not document.
+  "wasmtime==51.0.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
   # clvm needs chia_rs, which has no ready-made packages for Python 3.10 from 0.53 on.
   "chia_rs<0.53; python_version < '3.11'",
 ]
@@ -22,14 +26,14 @@ classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: Console",
   "Intended Audience :: Developers",
-  "Operating System :: OS Independent",
+  "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
   "Topic :: Software Development :: Build Tools",
   "Topic :: Security",
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "setuptools>=77"]
 
 [project.scripts]
 staunch = "staunch.cli:main"
@@ -41,6 +45,10 @@ Changelog = "https://github.com/Yarrow-Labs/Staunch/blob/main/CHANGELOG.md"
 
 [tool.setuptools]
 packages = ["staunch"]
+
+[tool.setuptools.package-data]
+# The compiler that runs in the sealed box, and the licences of what is in it.
+staunch = ["chialisp-wasi.wasm", "chialisp-wasi.LICENSES.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

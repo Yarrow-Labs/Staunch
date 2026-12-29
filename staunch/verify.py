@@ -8,7 +8,8 @@ The steps, in order:
    of its commit, not the working tree); each distinct program is a
    *variant*. Its *mod hash* is its tree hash, after any `precurry` values.
    A check that finds no match compiles many more times before it says so
-   (`_compile_and_compare`), because a rare variant is easy to miss.
+   (`_compile_and_compare`), because a rare variant is easy to miss. The compiles
+   run in the sealed box (`box`), or with the installed compiler (`build`).
 3. `verify_puzzle`: search the puzzle for the recipe's code. The search starts
    with the whole puzzle and goes breadth-first through every program curried
    into it, so it finds the code at any depth, inside wrappers Staunch has never
@@ -36,7 +37,7 @@ from typing import NamedTuple
 
 from clvm import SExp
 
-from . import build, program, scan
+from . import box, build, program, scan
 from .layers import Layer, name_of, peel
 from .recipe import Recipe, RecipeError
 
@@ -64,6 +65,7 @@ class Build:
     warnings: list[str]
     pinned: bool                     # the commit check passed
     fenced: bool                     # the compiles could read only the project's own files
+    sealed: bool                     # they ran in the sealed box, not with the installed compiler
 
     @property
     def compiles(self) -> int:
@@ -88,6 +90,7 @@ class Report:
             "commit": {"named": self.commit, "verified": self.build.pinned},
             "result": self.result.label,
             "fenced": self.build.fenced,
+            "sealed": self.build.sealed,
             "found_at": None if self.location is None else (" > ".join(self.location) or "the whole puzzle"),
             "variant": self.variant,
             "details": self.details,
@@ -118,13 +121,22 @@ def _git(root, *args, env=None) -> subprocess.CompletedProcess:
                           errors="surrogateescape", env=env)      # a file name need not be valid text
 
 
-def preflight(recipe: Recipe, *, allow_unpinned: bool = False) -> list[str]:
+def goes_in_box(recipe: Recipe, *, sealed: bool = True, fenced: bool = True) -> bool:
+    """Whether the recipe compiles in the sealed box: unless told otherwise, if it names the box's compiler.
+
+    `sealed=False` is --fence-only. `fenced=False` is --unfenced, which leaves out the box as well.
+    """
+    return sealed and fenced and recipe.compiler.split() == [build.COMPILER, box.VERSION]
+
+
+def preflight(recipe: Recipe, *, allow_unpinned: bool = False, sealed: bool = True, fenced: bool = True) -> list[str]:
     """Raise RecipeError if the recipe cannot be followed exactly; return warnings.
 
     `allow_unpinned` lets a recipe that names a commit be built from a folder
     that is not a git checkout, with a warning.
     """
-    return _preflight(recipe, allow_unpinned=allow_unpinned)[0]
+    in_box = goes_in_box(recipe, sealed=sealed, fenced=fenced)
+    return _preflight(recipe, allow_unpinned=allow_unpinned, in_box=in_box)[0]
 
 
 def _unchecked(recipe: Recipe, git_said: str) -> str:
@@ -139,7 +151,7 @@ def _unchecked(recipe: Recipe, git_said: str) -> str:
             f"or pass --allow-unpinned to build the files as they are. git said: {(git_said.strip() or '(nothing)').splitlines()[0]}")
 
 
-def _preflight(recipe: Recipe, *, allow_unpinned: bool = False) -> tuple[list[str], bool]:
+def _preflight(recipe: Recipe, *, allow_unpinned: bool, in_box: bool) -> tuple[list[str], bool]:
     """`preflight`, also saying whether the checkout passed the commit check."""
     try:
         package, version = recipe.compiler.split()
@@ -147,7 +159,8 @@ def _preflight(recipe: Recipe, *, allow_unpinned: bool = False) -> tuple[list[st
         raise RecipeError(f"\"compiler\" must read \"{build.COMPILER} <version>\", not {recipe.compiler!r}") from None
     if package != build.COMPILER:
         raise RecipeError(f"Staunch builds with {build.COMPILER} only; the recipe asks for {package}")
-    if (have := build.compiler_version()) != version:
+    # The box brings its own compiler, so there the installed one does not matter.
+    if not in_box and (have := build.compiler_version()) != version:
         raise RecipeError(f"the recipe needs {package} {version}; this machine has {have}. "
                           f"Install the right one: pip install {package}=={version}")
     files = [recipe.source, *recipe.include]
@@ -259,10 +272,24 @@ def _unreadable(tree: Path, starts: list[Path], submodules: list[Path]) -> tuple
 
 
 @contextmanager
-def _commit_compiler(recipe: Recipe, *, fenced: bool, timeout: float):
+def _opened(root: Path, source: Path, include: list[Path], *, in_box: bool, fenced: bool, timeout: float, memory: int):
+    """Yield a function that compiles `source` `times` times; compiles may read what is under `root`.
+
+    In the box, one server lasts as long as the context.
+    """
+    if in_box:
+        with box.opened(root, source, include, timeout=timeout, memory=memory) as compile_times:
+            yield compile_times
+    else:
+        yield partial(build.compile_many, source, include, readable=root, fenced=fenced, timeout=timeout)
+
+
+@contextmanager
+def _commit_compiler(recipe: Recipe, **how):
     """Export the recipe's commit and check it; yield a function that compiles it `times` times.
 
     Every call compiles the same exported files, which last as long as the context.
+    `how` is for `_opened`.
     """
     with _export(recipe) as (tree, root, submodules):
         paths = [recipe.source, *recipe.include]
@@ -292,16 +319,14 @@ def _commit_compiler(recipe: Recipe, *, fenced: bool, timeout: float):
                               "file must be named by a plain path inside the include folders, without \"..\" or an "
                               "absolute path, because other names can lead outside the commit's own files")
 
-        def compile_times(times: int) -> list[build.Variant]:
-            try:
-                return build.compile_many(source, include, times, readable=tree, fenced=fenced, timeout=timeout)
-            except build.BuildError as e:   # name the real files, not the scratch copies
-                raise type(e)(str(e).replace(str(root), str(recipe.root))) from None
-
-        yield compile_times
+        try:
+            with _opened(tree, source, include, **how) as compile_times:
+                yield compile_times
+        except build.BuildError as e:   # name the real files, not the scratch copies
+            raise type(e)(str(e).replace(str(root), str(recipe.root))) from None
 
 
-def _refuse_silent_substitutes(recipe: Recipe) -> None:
+def _refuse_silent_substitutes(recipe: Recipe, *, in_box: bool) -> None:
     """Refuse an unpinned source that a fenced compile could misread without an error.
 
     The compiler takes a file it may not open as missing and looks further: in a
@@ -309,39 +334,46 @@ def _refuse_silent_substitutes(recipe: Recipe) -> None:
     lead back into the project. So the fence alone can swap one file for another.
     With several include folders a symlink out of the root does this to a plain
     name; with one, a plain name has nowhere else to go.
+
+    The box itself stops at a file it refuses. There this is a second lock, and
+    says what is wrong before anything is compiled.
     """
-    instead = ("a fenced compile could silently use another file in its place. If you trust this source, "
-               "--unfenced compiles without the fence")
+    if in_box:
+        kind, risk = "sealed", "could be stopped at a file the box does not hold"
+        trust = "If you trust this source, --unfenced uses the installed compiler, with neither box nor fence"
+    else:
+        kind, risk = "fenced", "could silently use another file in its place"
+        trust = "If you trust this source, --unfenced compiles without the fence"
     if len({os.path.realpath(folder) for folder in recipe.include}) > 1:
         link, _ = _unreadable(recipe.root.resolve(), [recipe.source, *recipe.include], [])
         if link:
-            raise RecipeError(f"{link} is a symlink leading outside {recipe.root}, or lies under one; a fenced "
-                              "compile cannot follow it, and could silently use another file in its place. If you trust "
-                              "this source, --unfenced compiles without the fence")
+            raise RecipeError(f"{link} is a symlink leading outside {recipe.root}, or lies under one; a {kind} "
+                              f"compile cannot follow it, and {risk}. {trust}")
     if found := scan.find(recipe.source, recipe.include):
-        raise RecipeError(f"{found.path} line {found.line} {found.what}: in a fenced build every file must be named "
+        raise RecipeError(f"{found.path} line {found.line} {found.what}: in a {kind} build every file must be named "
                           f"by a plain path inside the include folders, without \"..\" or an absolute path, "
-                          f"because otherwise {instead}")
+                          f"because otherwise a {kind} compile {risk}. {trust}")
 
 
 @contextmanager
-def _compiler(recipe: Recipe, *, allow_unpinned: bool, fenced: bool, timeout: float):
-    """Check the recipe once; yield (compile, warnings, pinned).
+def _compiler(recipe: Recipe, *, allow_unpinned: bool, sealed: bool, fenced: bool, timeout: float, memory: int):
+    """Check the recipe once; yield (compile, describe).
 
     `compile(times)` compiles the source `times` times and returns the variants.
+    `describe(variants)` gives the `Build` for them.
     """
-    warnings, pinned = _preflight(recipe, allow_unpinned=allow_unpinned)
-    if pinned:
-        with _commit_compiler(recipe, fenced=fenced, timeout=timeout) as compile_times:
-            yield compile_times, warnings, pinned
-    else:
-        if fenced:
-            _refuse_silent_substitutes(recipe)
-        yield (partial(build.compile_many, recipe.source, recipe.include, readable=recipe.root, fenced=fenced,
-                       timeout=timeout), warnings, pinned)
+    in_box = goes_in_box(recipe, sealed=sealed, fenced=fenced)
+    how = {"in_box": in_box, "fenced": fenced, "timeout": timeout, "memory": memory}
+    warnings, pinned = _preflight(recipe, allow_unpinned=allow_unpinned, in_box=in_box)
+    if fenced and not pinned:
+        _refuse_silent_substitutes(recipe, in_box=in_box)
+    with (_commit_compiler(recipe, **how) if pinned
+          else _opened(recipe.root, recipe.source, recipe.include, **how)) as compile_times:
+        yield compile_times, partial(_built, recipe, warnings=warnings, pinned=pinned, fenced=fenced, sealed=in_box)
 
 
-def _built(recipe: Recipe, variants: list[build.Variant], warnings: list[str], pinned: bool, fenced: bool) -> Build:
+def _built(recipe: Recipe, variants: list[build.Variant], *, warnings: list[str], pinned: bool, fenced: bool,
+           sealed: bool) -> Build:
     """The `Build` for every compile made so far."""
     warnings = list(warnings)
     precurry = [v.hash for v in recipe.precurry]
@@ -349,7 +381,7 @@ def _built(recipe: Recipe, variants: list[build.Variant], warnings: list[str], p
     for variant in variants:
         code_hash = program.tree_hash(program.from_bytes(variant.program))
         mod_hashes.append(program.curried_hash(code_hash, precurry) if precurry else code_hash)
-    built = Build(variants, mod_hashes, warnings, pinned, fenced)
+    built = Build(variants, mod_hashes, warnings, pinned, fenced, sealed)
     if len(variants) > 1:
         counts = ", ".join(f"{h.hex()[:12]}… ({v.count} of {built.compiles})" for h, v in zip(mod_hashes, variants))
         warnings.append(f"this source is unstable: {built.compiles} compiles gave {len(variants)} different "
@@ -360,10 +392,14 @@ def _built(recipe: Recipe, variants: list[build.Variant], warnings: list[str], p
 
 
 def rebuild(recipe: Recipe, times: int = 16, *, allow_unpinned: bool = False, fenced: bool = True,
-            timeout: float = build.COMPILE_SECONDS) -> Build:
-    with _compiler(recipe, allow_unpinned=allow_unpinned, fenced=fenced, timeout=timeout) as (compile_times,
-                                                                                              warnings, pinned):
-        return _built(recipe, compile_times(times), warnings, pinned, fenced)
+            timeout: float = build.COMPILE_SECONDS, sealed: bool = True, memory: int = box.MEMORY_MB) -> Build:
+    """Compile the source `times` times. For `sealed` and `fenced`, see `goes_in_box`.
+
+    `timeout` (seconds) and `memory` (MB, in the box only) limit each compile.
+    """
+    with _compiler(recipe, allow_unpinned=allow_unpinned, sealed=sealed, fenced=fenced, timeout=timeout,
+                   memory=memory) as (compile_times, describe):
+        return describe(compile_times(times))
 
 
 def _merge(old: list[build.Variant], new: list[build.Variant]) -> list[build.Variant]:
@@ -384,20 +420,19 @@ class _Found(NamedTuple):
 
 def _compile_and_compare(recipe: Recipe, times: int, compare: Callable[[list[bytes]], _Found], *,
                          again: bool = True, most: int | None, on_more: Callable[[int, int], None] | None,
-                         allow_unpinned: bool, fenced: bool, timeout: float) -> tuple[Build, _Found]:
+                         **how) -> tuple[Build, _Found]:
     """Compile and compare, `times` times and then in further rounds, until something matches or a limit is reached.
 
     `compare` is given the mod hashes not seen before. `again=False` stops after
     one round. `most` replaces both limits. `on_more(done, limit)` is called when
-    a second round starts, and again if the limit then goes up.
+    a second round starts, and again if the limit then goes up. `how` is for `_compiler`.
     """
-    with _compiler(recipe, allow_unpinned=allow_unpinned, fenced=fenced, timeout=timeout) as (compile_times,
-                                                                                              warnings, pinned):
+    with _compiler(recipe, **how) as (compile_times, describe):
         variants = compile_times(times)
         seen: set[bytes] = set()
         said = None         # the limit last given to `on_more`
         while True:
-            built = _built(recipe, variants, warnings, pinned, fenced)
+            built = describe(variants)
             if new := [h for h in built.mod_hashes if h not in seen]:
                 found = compare(new)
                 if found.result != Result.NO_MATCH:
@@ -506,10 +541,11 @@ def _report(recipe: Recipe, built: Build, found: _Found, **more) -> Report:
 
 def verify_puzzle(recipe: Recipe, puzzle: SExp, times: int = 16, *, allow_unpinned: bool = False,
                   fenced: bool = True, timeout: float = build.COMPILE_SECONDS, most: int | None = None,
-                  on_more: Callable[[int, int], None] | None = None) -> Report:
+                  on_more: Callable[[int, int], None] | None = None, sealed: bool = True,
+                  memory: int = box.MEMORY_MB) -> Report:
     """Search a revealed puzzle for the recipe's code, at any depth.
 
-    See `_compile_and_compare` for `most` and `on_more`.
+    See `_compile_and_compare` for `most` and `on_more`, and `rebuild` for the rest.
     """
     searched = 0
 
@@ -530,7 +566,8 @@ def verify_puzzle(recipe: Recipe, puzzle: SExp, times: int = 16, *, allow_unpinn
 
     layers = peel(puzzle)
     built, found = _compile_and_compare(recipe, times, search, most=most, on_more=on_more,
-                                        allow_unpinned=allow_unpinned, fenced=fenced, timeout=timeout)
+                                        allow_unpinned=allow_unpinned, sealed=sealed, fenced=fenced, timeout=timeout,
+                                        memory=memory)
     report = _report(recipe, built, found, layers=layers)
     if searched > MAX_PLACES:
         report.warnings.append(f"the search stopped after {MAX_PLACES} places; a match deeper in was not looked for")
@@ -544,7 +581,8 @@ def verify_puzzle(recipe: Recipe, puzzle: SExp, times: int = 16, *, allow_unpinn
 
 def verify_hash(recipe: Recipe, target: bytes, times: int = 16, *, allow_unpinned: bool = False,
                 fenced: bool = True, timeout: float = build.COMPILE_SECONDS, most: int | None = None,
-                on_more: Callable[[int, int], None] | None = None) -> Report:
+                on_more: Callable[[int, int], None] | None = None, sealed: bool = True,
+                memory: int = box.MEMORY_MB) -> Report:
     """Check a bare puzzle hash. It cannot be peeled, so it is compared as it is."""
     open_values = any(not v.pinned for v in recipe.curry or [])
 
@@ -564,7 +602,8 @@ def verify_hash(recipe: Recipe, target: bytes, times: int = 16, *, allow_unpinne
 
     # With values left open the full hash cannot be worked out, so more compiles would not find it.
     built, found = _compile_and_compare(recipe, times, compare, again=not open_values, most=most, on_more=on_more,
-                                        allow_unpinned=allow_unpinned, fenced=fenced, timeout=timeout)
+                                        allow_unpinned=allow_unpinned, sealed=sealed, fenced=fenced, timeout=timeout,
+                                        memory=memory)
     report = _report(recipe, built, found)
     if report.result == Result.NO_MATCH:
         report.details.append("no match. A hash cannot be unwrapped, so if the coin is wrapped (a CAT, a "

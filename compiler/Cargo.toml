@@ -1,0 +1,18 @@
+[package]
+name = "chialisp-wasi"
+version = "0.0.1"
+edition = "2021"
+publish = false
+
+# Upstream is used unmodified, pinned by commit (tag 0.4.0). The repository was
+# formerly named clvm_tools_rs.
+[dependencies]
+clvm_tools_rs = { git = "https://github.com/Chia-Network/chialisp", rev = "a45aa191c4a074b9bc1cbdd305a8b289b4cf1ee8", default-features = false }
+clvmr = { version = "0.16.0", features = ["pre-eval"] }
+
+[profile.release]
+opt-level = 3
+strip = "symbols"
+
+# Keep cargo from looking for a workspace in the folders above.
+[workspace]

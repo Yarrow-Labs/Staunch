@@ -15,6 +15,7 @@ from staunch.recipe import load
 from staunch.verify import Result
 from test_verify import commit_all, git
 
+pytestmark = pytest.mark.usefixtures("native")     # test_box.py has the box's own tests
 A, B, RARE, ABSENT = (program.to_bytes(SExp.to([1, n])) for n in (10, 11, 12, 13))
 
 

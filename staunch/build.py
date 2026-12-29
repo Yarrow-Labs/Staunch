@@ -1,4 +1,8 @@
-"""Compile a Chialisp source, many times, and collect every distinct result.
+"""Compile a Chialisp source, many times, with the installed native compiler, and collect every distinct result.
+
+This is the path for `--fence-only`, `--unfenced` and recipes that name an older
+compiler. By default a recipe compiles in the sealed box instead (`box.py`), which
+shares this file's errors and results.
 
 Three facts about the compiler shape this file:
 
@@ -39,7 +43,7 @@ from pathlib import Path
 COMPILER = "clvm_tools_rs"
 # The default limit on one compile. Honest sources can be slow: one real one takes about six minutes.
 COMPILE_SECONDS = 600
-_LONGEST_WAIT = 1_000_000      # seconds; the system cannot wait for much more than twice this
+LONGEST_WAIT = 1_000_000       # seconds; the system cannot wait for much more than twice this
 
 # Run in a fresh Python process for each compile; see points 1 and 3 above.
 _CHILD = Path(__file__).with_name("_fence_child.py").read_text(encoding="utf-8")
@@ -94,13 +98,10 @@ def compile_once(source: Path, include: list[Path], *, readable: Path | None = N
                 # An empty folder: a classic `include` falls back to the cwd. (`compile_clvm` writes
                 # nothing there; it is the `run` tool that writes a symbol file.)
                 cwd=work,
-                timeout=min(timeout, _LONGEST_WAIT),       # on expiry, `run` kills the child and waits for it
+                timeout=min(timeout, LONGEST_WAIT),        # on expiry, `run` kills the child and waits for it
             )
         except subprocess.TimeoutExpired:
-            raise BuildError(
-                f"the compile of {source} was stopped at the time limit of {timeout:.15g} seconds. Some honest "
-                "sources are just slow (one real one takes about six minutes); --compile-timeout SECONDS raises "
-                "the limit for each compile") from None
+            raise too_slow(source, timeout) from None
         if done.returncode != 0:
             raise _failure(source, done, fenced)
         text = out.read_text().strip()
@@ -110,25 +111,52 @@ def compile_once(source: Path, include: list[Path], *, readable: Path | None = N
         raise BuildError(f"the compiler wrote something that is not a program for {source}: {text[:200]}") from None
 
 
+def too_slow(source: Path, timeout: float) -> BuildError:
+    return BuildError(
+        f"the compile of {source} was stopped at the time limit of {timeout:.15g} seconds. Some honest "
+        "sources are just slow (one real one takes about six minutes); --compile-timeout SECONDS raises "
+        "the limit for each compile")
+
+
+def no_fence(source: Path, said: str) -> FenceUnavailable:
+    why = (said or "(no reason given)").splitlines()[0]
+    return FenceUnavailable(
+        f"the compile of {source} could not be fenced: {why}. Without the fence, a source can make the "
+        "compiler read and write files anywhere you can, so it was not compiled. If you trust this source, "
+        "--unfenced compiles without the fence")
+
+
+def does_not_build(source: Path, said: str, *, confined: bool) -> BuildError:
+    """The compiler's own complaint. `confined`: it could read only the project's own files."""
+    message = f"compile failed for {source}: {said}"
+    if confined and _FILE_FAILURE.search(said):
+        message += "\nThe compile can read only the project's own files."
+    return BuildError(message)
+
+
+def tally(programs: list[bytes]) -> list[Variant]:
+    """Each distinct program, most common first."""
+    return [Variant(p, n) for p, n in collections.Counter(programs).most_common()]
+
+
+def workers() -> int:
+    """How many compiles to run at once."""
+    return min(8, os.cpu_count() or 2)
+
+
 def _failure(source: Path, done: subprocess.CompletedProcess, fenced: bool) -> BuildError:
     """The error for a child that did not exit with 0."""
     said = done.stderr.strip()
     if done.returncode == _NO_FENCE:
-        why = (said or "(no reason given)").splitlines()[0]
-        return FenceUnavailable(
-            f"the compile of {source} could not be fenced: {why}. Without the fence, a source can make the "
-            "compiler read and write files anywhere you can, so it was not compiled. If you trust this source, "
-            "--unfenced compiles without the fence")
+        return no_fence(source, said)
     if done.returncode < 0:
         try:
             name = signal.Signals(-done.returncode).name
         except ValueError:
             name = str(-done.returncode)
         said = f"the compiler was killed by signal {name}" + (f": {said}" if said else "")
-    message = f"compile failed for {source}: {said or f'the compiler exited with code {done.returncode}'}"
-    if fenced and done.returncode == _COMPILE_ERROR and _FILE_FAILURE.search(said):
-        message += "\nThe compile can read only the project's own files."
-    return BuildError(message)
+    return does_not_build(source, said or f"the compiler exited with code {done.returncode}",
+                          confined=fenced and done.returncode == _COMPILE_ERROR)
 
 
 def compile_many(source: Path, include: list[Path], times: int = 16, *, readable: Path | None = None,
@@ -151,6 +179,6 @@ def compile_many(source: Path, include: list[Path], times: int = 16, *, readable
             failed.set()
             raise
 
-    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
+    with ThreadPoolExecutor(max_workers=workers()) as pool:
         programs = list(pool.map(one, range(times)))
-    return [Variant(p, n) for p, n in collections.Counter(programs).most_common()]
+    return tally(programs)

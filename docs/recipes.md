@@ -20,8 +20,9 @@ Put a file such as `staunch/my_puzzle.json` in your repo:
 }
 ```
 
-Check it rebuilds, from your repo's root (on Linux 5.13 or later: Staunch
-compiles behind a file fence, which keeps the source to your project's files):
+Check it rebuilds, from your repo's root (on x86_64 Linux with Landlock: Staunch
+compiles in a sealed box, which holds only your project's files; see
+[Checking a contract](guide.md#1-what-you-need)):
 
 ```sh
 staunch build staunch/my_puzzle.json --root .
@@ -58,16 +59,19 @@ repository's own files, not those of a git submodule in it. In your source
 too, name every file in an `include`, `embed-file` or `compile-file` by a plain
 path inside the include folders, written out: Staunch refuses `..`, absolute
 paths and names the program works out (only `--unfenced` with no commit checked
-lets them by). Keep every file the build reads inside the project, and do not
-put the source's own path into the program (`_get_compile_filename` and the
-like): a pinned build compiles in a randomly named folder, so it could not be
-matched.
+lets them by). Keep every file the build reads inside the project. A symlink
+must be relative and must not leave the project: an absolute symlink stops the
+build, even if it points inside. Do not put the source's own path into the
+program (`_get_compile_filename` and the like). In the sealed box that path
+starts with `/staunch-sealed-project`, so a program you built any other way
+holds a different one and will not match.
 
 **Find your compiler version** with `pip show clvm_tools_rs`. Chia's own
-puzzles reproduce on 0.4.0. If you built with something else, such as the `run`
-command or another tool, check that `staunch build` gives your deployed hash:
-the `run` command does not always give the same bytes as the compiler function
-Staunch uses.
+puzzles reproduce on 0.4.0, which comes with Staunch: users need not install it.
+For an older version, they need that version installed. If you built with
+something else, such as the `run` command or another tool, check that
+`staunch build` gives your deployed hash: the `run` command does not always give
+the same bytes as the compiler function Staunch uses.
 
 ## 3. Curried values
 
@@ -159,7 +163,8 @@ programs, before it answers "no match" (`--max-compiles N` changes that). This
 makes a "no match" slower, and still does not rule out a rarer program.
 
 Each compile is stopped after 600 seconds. If yours is slower, tell your users
-to pass `--compile-timeout SECONDS`.
+to pass `--compile-timeout SECONDS`. In the sealed box each compile may also use
+1024 MB of memory; if yours needs more, tell them to pass `--compile-memory MB`.
 
 ## 6. Publishing checklist
 

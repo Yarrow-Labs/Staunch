@@ -257,7 +257,7 @@ def test_warp_green_puzzles_curried_in_two_steps_on_mainnet(recipe, coin, locati
 
 # --- an unstable source -------------------------------------------------
 
-def test_two_variants_are_reported_and_either_can_match(monkeypatch):
+def test_two_variants_are_reported_and_either_can_match(monkeypatch, native):
     r = load(CHIA / "standard_wallet.recipe.json")
     real = build.compile_once(r.source, r.include)
     other = program.to_bytes(SExp.to([b"\x01", b"\x01"]))
@@ -457,7 +457,7 @@ def test_an_absolute_symlink_is_refused_in_a_pinned_build(tmp_path):
     (repo / "real" / "k.clib").write_text("((defconstant K 1))\n")
     repo, pinned = linked_repo(tmp_path, {"inc/k.clib": repo / "real" / "k.clib"})
     assert str(repo / "inc" / "k.clib") in refused_link(pinned)
-    assert verify.rebuild(small_recipe(tmp_path, repo), 1)      # control: the working tree follows it
+    assert verify.rebuild(small_recipe(tmp_path, repo), 1, sealed=False)      # control: the working tree follows it
 
 
 def test_a_relative_symlink_out_of_the_repository_is_refused(tmp_path):
@@ -632,7 +632,7 @@ def test_a_committed_absolute_link_the_recipe_names_is_refused(tmp_path):
     repo, pinned = linked_repo(tmp_path, {"link.clsp": tmp_path / "repo" / "main.clsp"})
     named = small_recipe(tmp_path, repo, commit=pinned.commit, source="link.clsp")
     assert str(repo / "link.clsp") in refused_link(named)
-    assert verify.rebuild(small_recipe(tmp_path, repo, source="link.clsp"), 1)      # control: unpinned
+    assert verify.rebuild(small_recipe(tmp_path, repo, source="link.clsp"), 1, sealed=False)      # control: unpinned
 
 
 def test_a_committed_link_that_leaves_and_returns_is_refused_as_a_link(tmp_path):

@@ -15,9 +15,10 @@ import argparse
 import json
 import math
 import sys
+import traceback
 from pathlib import Path
 
-from . import __version__, build, fetch, program, verify
+from . import __version__, box, build, fetch, program, verify
 from .recipe import RecipeError, load
 from .verify import Report, Result, rebuild, verify_hash, verify_puzzle
 
@@ -53,6 +54,8 @@ def print_report(report: Report) -> None:
                           else "the working folder, not checked against a commit"))
     print("  Fence: " + ("on, the compile could read only the project's own files" if built.fenced
                          else "off (--unfenced)"))
+    print("  Box: " + (f"on, {build.COMPILER} {box.VERSION} ran inside a WebAssembly sandbox" if built.sealed
+                       else "off, the installed native compiler was used"))
     for warning in report.warnings:
         print(f"\nWarning: {warning}")
 
@@ -84,6 +87,23 @@ def _count(text: str) -> int:
     return value
 
 
+def _megabytes(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if not box.LEAST_MEMORY_MB <= value <= box.MOST_MEMORY_MB:
+        raise argparse.ArgumentTypeError(f"must be a whole number of megabytes from {box.LEAST_MEMORY_MB} to "
+                                         f"{box.MOST_MEMORY_MB}, not {text!r}")
+    return value
+
+
+def _how(args) -> dict:
+    """The options on how to compile, as `rebuild`, `verify_puzzle` and `verify_hash` take them."""
+    return {"allow_unpinned": args.allow_unpinned, "sealed": not args.fence_only, "fenced": not args.unfenced,
+            "timeout": args.compile_timeout, "memory": args.compile_memory}
+
+
 def _say_more(done: int, limit: int) -> None:
     """A check is taking longer; stderr, so that stdout holds only the report."""
     print(f"No match in {done} compile{'s' if done > 1 else ''}; compiling up to {limit} times in case the source "
@@ -91,8 +111,7 @@ def _say_more(done: int, limit: int) -> None:
 
 
 def cmd_build(args) -> int:
-    built = rebuild(load(args.recipe, args.root), args.n, allow_unpinned=args.allow_unpinned,
-                    fenced=not args.unfenced, timeout=args.compile_timeout)
+    built = rebuild(load(args.recipe, args.root), args.n, **_how(args))
     for mod_hash, variant in zip(built.mod_hashes, built.variants):
         print(f"{mod_hash.hex()}  {variant.count} of {args.n} compiles, {len(variant.program)} bytes")
     for warning in built.warnings:
@@ -102,8 +121,7 @@ def cmd_build(args) -> int:
 
 def cmd_verify(args) -> int:
     recipe = load(args.recipe, args.root)
-    opts = {"allow_unpinned": args.allow_unpinned, "fenced": not args.unfenced, "timeout": args.compile_timeout,
-            "most": args.max_compiles, "on_more": _say_more}
+    opts = {**_how(args), "most": args.max_compiles, "on_more": _say_more}
     if args.coin:
         puzzle, puzzle_hash = fetch.coin(args.coin, args.chia, args.max_puzzle_bytes)
         if puzzle is None:
@@ -138,11 +156,20 @@ def parser() -> argparse.ArgumentParser:
         p.add_argument("--compile-timeout", type=_seconds, default=build.COMPILE_SECONDS, metavar="SECONDS",
                        help="stop a compile that takes longer than this; the limit is per compile, not for the "
                             f"whole run (default {build.COMPILE_SECONDS})")
+        p.add_argument("--compile-memory", type=_megabytes, default=box.MEMORY_MB, metavar="MB",
+                       help="stop a compile in the sealed box that needs more memory than this; a very large include "
+                            f"can need more (default {box.MEMORY_MB}, at most {box.MOST_MEMORY_MB}). The native "
+                            "compiler has no such limit")
         p.add_argument("--strict", action="store_true", help="exit 3 if the source compiles more than one way")
         p.add_argument("--allow-unpinned", action="store_true",
                        help="build the files as they are if the recipe names a commit but --root is not a git checkout")
-        p.add_argument("--unfenced", action="store_true",
-                       help="compile without the file fence, for a source you trust: it can read and write your files")
+        native = p.add_mutually_exclusive_group()
+        native.add_argument("--fence-only", action="store_true",
+                            help=f"use the installed native compiler behind the file fence, not the sealed box. Recipes "
+                                 f"that name a compiler older than {box.VERSION} always do")
+        native.add_argument("--unfenced", action="store_true",
+                            help="use the installed native compiler with neither box nor fence, for a source you "
+                                 "trust: it can read and write your files")
 
     common(commands.add_parser("build", help="rebuild a recipe and print its mod hash"))
     v = commands.add_parser("verify", help="check a recipe against a puzzle, coin or hash")
@@ -169,6 +196,12 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_build(args) if args.command == "build" else cmd_verify(args)
     except (RecipeError, build.BuildError, fetch.FetchError, ValueError, OSError) as e:
         print(f"Refused: {e}", file=sys.stderr)
+        return EXIT_REFUSED
+    except Exception as e:
+        # Python would exit with 1 for this, and here that means "no match".
+        traceback.print_exc()
+        print(f"Refused: Staunch itself broke down ({type(e).__name__}). This says nothing about the source or the "
+              "puzzle", file=sys.stderr)
         return EXIT_REFUSED
 
 

@@ -10,7 +10,8 @@ python -m venv .venv
 .venv/bin/pytest
 ```
 
-The tests take under a minute and need no network.
+The tests take a few minutes and need no network. Run them on x86_64 Linux with
+Landlock: elsewhere many are skipped or fail.
 
 ## Ground rules
 
@@ -20,6 +21,9 @@ The tests take under a minute and need no network.
 - **Keep the code readable by an auditor.** Short functions, plain names, a
   comment where the reason is not obvious. `docs/how-it-works.md` maps the code;
   update it when you move things.
+- **The compiler module** (`staunch/chialisp-wasi.wasm`) is built from
+  `compiler/`. A change to its driver or to anything pinned there means a new
+  module and fingerprint: see [compiler/README.md](compiler/README.md).
 - **New standard layers** go in `staunch/layers.py`, with a test that rebuilds
   the layer from its published source and a real mainnet puzzle that uses it.
 

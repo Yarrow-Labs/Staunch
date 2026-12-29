@@ -24,7 +24,8 @@ sure what they read is what runs.
 
 ## Try it in two minutes
 
-You need Linux (kernel 5.13 or later), Python 3.10 or later, and git.
+Staunch is for Linux. You need x86_64 Linux with Landlock (kernel 5.13 or
+later), Python 3.10 or later, and git.
 
 ```sh
 pip install staunch
@@ -42,17 +43,29 @@ staunch verify examples/chia_puzzles/cat_v2.json --root chia_puzzles --puzzle-fi
 
 Then try `cat_v2_one_token.json`, which also checks which token it is.
 
-### The file fence
+### The sealed box and the file fence
 
 A Chialisp source can make the compiler read and write any file you can, while
-it compiles. So Staunch runs every compile behind a fence (Linux Landlock,
-nothing extra to install): it can read only the project's own files and write
-only a scratch folder. Where the fence cannot be put up (macOS, Windows, an old
-kernel, some containers), Staunch refuses to compile. `--unfenced` compiles
-without it, for a source you trust.
+it compiles. So Staunch compiles in a **sealed box**: the same compiler,
+`clvm_tools_rs` 0.4.0, built as a WebAssembly module that comes with Staunch.
+Inside the box there are only the project's own files, read-only, and no
+network. The box also runs behind a **file fence** (Linux Landlock), so a
+hostile source would have to get through both. `pip install` brings everything
+the box needs.
 
-On macOS and Windows, Staunch is therefore usable only with `--unfenced`, and
-is untested there.
+The box runs on x86_64 Linux with Landlock. Where it cannot run, Staunch
+refuses, and never changes to another compiler by itself. You can choose one:
+
+- `--fence-only` uses the installed native compiler behind the file fence,
+  without the box. It still needs Landlock.
+- `--unfenced` uses the installed native compiler with neither box nor fence.
+  Use it only for a source you trust: it can read and write your files.
+
+Recipes that name an older compiler than 0.4.0 use the installed one, behind
+the fence.
+
+Staunch is for Linux. It is not supported or tested on macOS or Windows, where
+it refuses to compile unless you pass `--unfenced`.
 
 ## What you can check
 
@@ -76,9 +89,11 @@ beside their source.
 | **NO MATCH**, different values | The recipe's code, but a curried value differs; each one is named | `values-differ` | 1 |
 | **NO MATCH** | The recipe's code is nowhere in the puzzle | `no-match` | 1 |
 
-Staunch exits 2 when it refuses to run, for example with the wrong compiler
-version, a checkout at the wrong commit, or a compile it cannot fence. It never
-guesses.
+Staunch exits 2 when it refuses, for example: a checkout at the wrong commit,
+a box or fence that cannot be put up here, a compile that runs out of memory,
+stack or time or is refused a file, a source that does not compile, or an
+installed compiler of the wrong version where that one is used. A refusal is
+never a "no match". Staunch never guesses.
 
 A source that compiles to more than one program can give the code on chain only
 now and then. So before `verify` answers **NO MATCH** for code it did not find,
@@ -116,7 +131,7 @@ that case is only a warning and the exit code stays 0.
 
 ## Status
 
-Version 0.2.1. Tested on 115 puzzles from Chia, TibetSwap and warp.green, and on
+Version 0.3.0. Tested on 115 puzzles from Chia, TibetSwap and warp.green, and on
 live mainnet coins of 32 of them. See [CHANGELOG.md](https://github.com/Yarrow-Labs/Staunch/blob/main/CHANGELOG.md).
 
 ## Licence

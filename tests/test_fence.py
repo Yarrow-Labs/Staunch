@@ -18,6 +18,7 @@ try:
 except (_fence_child.FenceError, OSError) as e:
     NO_LANDLOCK = str(e)
 
+pytestmark = pytest.mark.usefixtures("native")     # test_box.py has the box's own tests
 needs_landlock = pytest.mark.skipif(NO_LANDLOCK is not None, reason=f"Landlock is unavailable: {NO_LANDLOCK}")
 
 HONEST = "(mod (X) (include k.clib) (+ X K))\n"
